@@ -117,10 +117,10 @@ const Config = {
   // --------------------------------------------------------------------------
   // [networkConfig] WebSocketサーバー接続に関する設定
   // --------------------------------------------------------------------------
-  network: {wss://keibaking.onrender.com
+  network: {
     // 効果：接続先のWebSocketサーバーURLを指定する。
     // 注意：同一プロトコル（http->ws, https->wss）または指定のWebSocketサーバーアドレスを設定してください。
-    WS_URL: (window.location.protocol === "https:" ? "wss://" : "ws://") + (window.location.host || "localhost:8080"),
+    WS_URL: "wss://keibaking.onrender.com",
     // 効果：自動再接続の試行間隔（ミリ秒）
     RECONNECT_INTERVAL_MS: 3000,
     // 効果：WebSocket接続維持用ハートビート送信間隔（ミリ秒）
