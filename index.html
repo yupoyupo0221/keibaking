@@ -1,0 +1,4402 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>当てろ！競馬王 - 競馬予想オンライン対戦ゲーム</title>
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Google Fonts: M PLUS Rounded 1c & Inter -->
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;900&family=M+PLUS+Rounded+1c:wght@500;700;800;900&display=swap" rel="stylesheet">
+  <style>
+    /* 基本フォント設定 */
+    body {
+      font-family: 'M PLUS Rounded 1c', 'Inter', sans-serif;
+      margin: 0;
+      padding: 0;
+      overflow-x: hidden;
+      user-select: none;
+    }
+
+    /* カスタムスクロールバー */
+    ::-webkit-scrollbar {
+      width: 8px;
+      height: 8px;
+    }
+    ::-webkit-scrollbar-track {
+      background: rgba(0, 0, 0, 0.05);
+      border-radius: 4px;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: rgba(66, 165, 245, 0.5);
+      border-radius: 4px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: rgba(66, 165, 245, 0.8);
+    }
+
+    /* ポップなボタンアニメーション */
+    .btn-pop {
+      transition: transform 0.12s cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 0.12s ease, background-color 0.15s ease;
+    }
+    .btn-pop:hover:not(:disabled) {
+      transform: translateY(-2px);
+    }
+    .btn-pop:active:not(:disabled) {
+      transform: translateY(2px);
+    }
+
+    /* レースキャンバス設定 */
+    #raceCanvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      border-radius: 1rem;
+    }
+
+    /* 特殊演出用アニメーション */
+    @keyframes pulseGlow {
+      0%, 100% { transform: scale(1); opacity: 1; }
+      50% { transform: scale(1.05); opacity: 0.85; }
+    }
+    .animate-pulse-glow {
+      animation: pulseGlow 1.5s infinite ease-in-out;
+    }
+
+    @keyframes slideUpFade {
+      from { opacity: 0; transform: translateY(15px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    .animate-slide-up {
+      animation: slideUpFade 0.35s ease-out forwards;
+    }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col transition-colors duration-300">
+
+  <!-- アプリケーションルートコンテナ -->
+  <div id="app" class="flex-grow flex flex-col w-full max-w-6xl mx-auto p-2 sm:p-4 md:p-6"></div>
+
+  <!-- カスタムメッセージボックス（alert/confirmの代替） -->
+  <div id="modalOverlay" class="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 hidden items-center justify-center p-4">
+    <div id="modalBox" class="bg-white rounded-3xl shadow-2xl max-w-md w-full p-6 transform transition-all border-4">
+      <h3 id="modalTitle" class="text-xl font-black mb-2">お知らせ</h3>
+      <p id="modalMessage" class="text-sm sm:text-base mb-6 whitespace-pre-line leading-relaxed"></p>
+      <div id="modalButtons" class="flex justify-end gap-3"></div>
+    </div>
+  </div>
+
+  <!-- トースト通知エリア -->
+  <div id="toastContainer" class="fixed bottom-4 right-4 z-50 flex flex-col gap-2 pointer-events-none"></div>
+
+<script>
+/**
+ * ============================================================================
+ * 競馬予想オンライン対戦ゲーム「当てろ！競馬王」
+ * ============================================================================
+ * 【アーキテクチャ構成】
+ * 単一ファイル内で保守性・拡張性を最大化するため、役割ごとに名前空間(モジュール)を分離しています。
+ * 1. Config       : ゲーム全体・レース・UI・テキスト・アバター・画像パスの設定一元管理
+ * 2. Data         : 馬30頭、特殊能力30種、CPU11人、コース・天候のマスターデータ
+ * 3. Storage      : localStorageを用いた設定・ルーム情報の永続化
+ * 4. AvatarEngine : 40種類のオリジナルアニメ調アバターSVG生成＆フォールバック管理
+ * 5. RaceCore     : レースシミュレーション（速度・スタミナ・転倒・スプリント・特殊能力・順位）
+ * 6. EconomyCore  : 予想受付・オッズ計算・配当計算・ポイント更新
+ * 7. CpuEngine    : CPUの予想ロジック・自信度計算・賭けポイント決定・性格補正
+ * 8. OnlineEngine : WebSocketによるオンラインルーム作成・参加・状態同期・切断/再接続管理
+ * 9. RaceRenderer : 2D横スクロールレースのCanvas描画＆カメラワーク＆エフェクト演出
+ * 10. UIManager   : 全10画面の描画と入力ハンドリング、状態遷移管理
+ * ============================================================================
+ */
+
+/* ============================================================================
+ * 1. 設定管理モジュール (Config)
+ * すべての設定項目に「効果」と「破綻しにくい目安範囲」を記載しています。
+ * ============================================================================ */
+const Config = {
+  // --------------------------------------------------------------------------
+  // [networkConfig] WebSocketサーバー接続に関する設定
+  // --------------------------------------------------------------------------
+  network: {
+    // 効果：接続先のWebSocketサーバーURLを指定する。
+    // 注意：同一プロトコル（http->ws, https->wss）または指定のWebSocketサーバーアドレスを設定してください。
+    WS_URL: (window.location.protocol === "https:" ? "wss://" : "ws://") + (window.location.host || "localhost:8080"),
+    // 効果：自動再接続の試行間隔（ミリ秒）
+    RECONNECT_INTERVAL_MS: 3000,
+    // 効果：WebSocket接続維持用ハートビート送信間隔（ミリ秒）
+    PING_INTERVAL_MS: 20000
+  },
+
+  // --------------------------------------------------------------------------
+  // [gameConfig] ゲーム進行・ルールに関する基本設定
+  // --------------------------------------------------------------------------
+  game: {
+    // 効果：1試合あたりの総レース数を設定する。
+    // 目安範囲：3～10レース。
+    // 注意：増やすと1試合のプレイ時間が長くなります。
+    TOTAL_RACES: 5,
+
+    // 効果：1レースに出走する馬の頭数を設定する。
+    // 目安範囲：4頭固定（UIレイアウト・順位演出が4頭前提のため）。
+    // 注意：変更する場合はUIおよび着順演出の調整が必要です。
+    HORSES_PER_RACE: 4,
+
+    // 効果：ルームの最小参加人数（人間＋CPU合計）を設定する。
+    // 目安範囲：4～8人。
+    MIN_PLAYERS: 8,
+
+    // 効果：ルームの最大参加人数（人間＋CPU合計）を設定する。
+    // 目安範囲：8～16人。
+    MAX_PLAYERS: 12,
+
+    // 効果：設定値検証時のシステム許容上限人数。
+    // 目安範囲：12～20人。
+    SYSTEM_MAX_PLAYERS_LIMIT: 16,
+
+    // 効果：デフォルトの予想制限時間（秒）を設定する。
+    // 目安範囲：60～180秒（1～3分）。
+    DEFAULT_PREDICTION_TIME_SEC: 60,
+
+    // 効果：自由設定方式での最小賭けポイントを設定する。
+    // 目安範囲：100～500ポイント（100単位）。
+    MIN_STAKE_LIMIT: 100,
+
+    // 効果：自由設定方式での最大賭けポイントを設定する。
+    // 目安範囲：500～2000ポイント（100単位）。
+    MAX_STAKE_LIMIT: 1000,
+
+    // 効果：賭けポイントの増減単位を設定する。
+    // 目安範囲：50～100ポイント。
+    STAKE_STEP: 100,
+
+    // 効果：通信切断から失格になるまでの猶予時間（秒）を設定する。
+    // 目安範囲：30～120秒（仕様基準は60秒＝1分）。
+    DISCONNECT_TIMEOUT_SEC: 60,
+
+    // 効果：最終結果画面表示後、ルームが自動解散するまでの時間（秒）を設定する。
+    // 目安範囲：60～600秒（仕様基準は300秒＝5分）。
+    ROOM_CLOSE_TIMEOUT_SEC: 300,
+
+    // 効果：再現性テスト用の固定乱数シード（nullの場合は通常のランダム）。
+    // 目安範囲：null または 任意の整数（例: 12345）。
+    RANDOM_SEED: null
+  },
+
+  // --------------------------------------------------------------------------
+  // [raceConfig] レース物理・確率・時間に関する設定
+  // --------------------------------------------------------------------------
+  race: {
+    // 効果：1アクションあたりの基本移動距離（メートル）を設定する。
+    // 目安範囲：5～20m。
+    // 注意：変更するとレースの総アクション数やイベント発生機会も変化します。
+    ACTION_DISTANCE: 10,
+
+    // 効果：基本通常速度のベース値を設定する。
+    // 目安範囲：8.0～15.0。
+    BASE_SPEED: 10.0,
+
+    // 効果：スピード能力値が通常速度に与える影響係数の分母（10 / (2.5 * 100)）。
+    // 目安範囲：2.0～3.5。値が小さいほどスピード能力差が大きく開きます。
+    SPEED_DIVISOR: 2.5,
+
+    // 効果：速度が負にならないための最低保証速度を設定する。
+    // 目安範囲：1.0～3.0。
+    MIN_SPEED_FLOOR: 2.0,
+
+    // 効果：1アクションごとの基本加速度ベース値を設定する。
+    // 目安範囲：0.3～1.0。
+    BASE_ACCELERATION: 0.5,
+
+    // 効果：加速力能力値が加速度に与える影響係数の分母（0.5 / (1.25 * 100)）。
+    // 目安範囲：1.0～2.0。
+    ACCEL_DIVISOR: 1.25,
+
+    // 効果：初期スタミナのベース値を設定する。
+    // 目安範囲：80～150。
+    BASE_STAMINA: 100,
+
+    // 効果：1アクションあたりの基本スタミナ消費量を設定する。
+    // 目安範囲：0.8～1.5。
+    // 注意：増やすと長距離でスタミナ切れが多発します。
+    BASE_STAMINA_CONSUMPTION: 1.0,
+
+    // 効果：スタミナ消費量の毎アクションランダム変動幅（最小倍率・最大倍率）。
+    // 目安範囲：最小 0.6～0.9 / 最大 1.1～1.4。
+    STAMINA_RANDOM_MIN: 0.8,
+    STAMINA_RANDOM_MAX: 1.2,
+
+    // 効果：通常時のスタミナ切れによる速度低下率（0.5 = 最高速度の50%に低下）。
+    // 目安範囲：0.4～0.7。
+    OUT_OF_STAMINA_SPEED_RATIO: 0.5,
+
+    // 効果：スタミナ切れ軽減能力発動時の速度維持率（0.7 = 30%低下の70%維持）。
+    // 目安範囲：0.6～0.85。
+    OUT_OF_STAMINA_MITIGATED_RATIO: 0.7,
+
+    // 効果：特殊コース「スタミナ消費増加」時の消費倍率（仮設定）。
+    // 目安範囲：1.2～1.8倍。
+    HEAVY_COURSE_STAMINA_MULTIPLIER: 1.4,
+
+    // 効果：安定性0のときの1アクションあたりの基本転倒確率（%）。
+    // 目安範囲：0.3～1.0%。高すぎるとレースが荒れすぎます。
+    BASE_FALL_PROBABILITY_PERCENT: 1.0,
+
+    // 効果：転倒時の停止時間（秒）を設定する。
+    // 目安範囲：2.0～4.0秒（仕様基準は3.0秒）。
+    FALL_STOP_DURATION_SEC: 3.0,
+
+    // 効果：スプリントの1アクションあたりの基本発生確率（%）。
+    // 目安範囲：0.3～1.5%。
+    BASE_SPRINT_PROBABILITY_PERCENT: 1.0,
+
+    // 効果：スプリントの継続時間（秒）を設定する。
+    // 目安範囲：2.0～4.0秒（仕様基準は3.0秒）。
+    SPRINT_DURATION_SEC: 2.0,
+
+    // 効果：スプリント中の最高速度倍率（通常時最高速度の何倍まで上がるか）。
+    // 目安範囲：1.5～2.2倍（仕様基準は2.0倍）。
+    SPRINT_MAX_SPEED_MULTIPLIER: 2.0,
+
+    // 効果：毎アクションの通常速度に加わるランダム揺らぎ幅（0.05 = ±5%）。
+    // 目安範囲：0.02～0.10（±2%～±10%）。
+    SPEED_RANDOM_FLUCTUATION: 0.05,
+
+    // 効果：画面アニメーションの目標再生時間（秒）。内部シミュレーション結果には影響しない。
+    // 目安範囲：短距離 20～30秒 / 中距離 25～35秒 / 長距離 30～40秒。
+    TARGET_ANIMATION_DURATION: {
+      500: 25,
+      1000: 30,
+      1500: 35
+    }
+  },
+
+  // --------------------------------------------------------------------------
+  // [uiConfig] テーマカラー・アバター・演出時間の設定
+  // --------------------------------------------------------------------------
+  ui: {
+    // 効果：ゲーム全体の配色テーマを設定する。
+    // 目安範囲：背景は明るく、文字とのコントラストを十分に確保すること。
+    THEME: {
+      primary: "#42A5F5",     // メインカラー（明るい青）
+      secondary: "#81D4FA",   // サブカラー（水色）
+      accent: "#FFD54F",      // アクセントカラー（黄色）
+      background: "#EAF6FF",  // 背景色（非常に薄い青）
+      card: "#FFFFFF",        // カード背景（白）
+      text: "#263746",        // 通常文字（濃い青灰色）
+      subText: "#647786",     // 補助文字
+      success: "#43B581",     // 成功・的中（緑）
+      warning: "#FFB74D",     // 注意・警告（オレンジ）
+      danger: "#EF5350",      // 危険・マイナス（赤）
+      disabled: "#9E9E9E"     // 失格・無効（グレー）
+    },
+
+    // 効果：アバター選択画面の一覧表示列数（PC画面時）を設定する。
+    // 目安範囲：5～10列。
+    AVATAR_GRID_COLUMNS: 8,
+
+    // 効果：順位表や参加者一覧に表示するアバターアイコンのサイズ（px）を設定する。
+    // 目安範囲：36～64px。小さすぎると顔が判別しにくくなります。
+    AVATAR_ICON_SIZE: 44,
+
+    // 効果：アバター選択画面で選択中のアバターに付く枠線の色を設定する。
+    // 目安範囲：視認性の高いアクセントカラー推奨。
+    AVATAR_SELECTED_BORDER_COLOR: "#FFD54F",
+
+    // 効果：レース開始前のカウントダウン1カウントあたりの表示時間（ミリ秒）。
+    // 目安範囲：600～1000ms。
+    COUNTDOWN_STEP_MS: 800,
+
+    // 効果：レース終了後の着順発表（1着→2着→3着→4着）の間隔（ミリ秒）。
+    // 目安範囲：800～1500ms。
+    PODIUM_REVEAL_INTERVAL_MS: 1000
+  },
+
+  // --------------------------------------------------------------------------
+  // [assetsConfig] 画像ファイルパスの管理（未配置時はSVG/Canvas代替描画が自動動作）
+  // --------------------------------------------------------------------------
+  assets: {
+    // 効果：画像ファイルのベースディレクトリを指定する。
+    // 注意：外部画像を配置した場合は自動的に読み込みを試行し、失敗時は内蔵グラフィックを描画します。
+    BASE_PATH: "assets/",
+    HORSE_IMAGE_DIR: "assets/horses/",
+    CHARACTER_IMAGE_DIR: "assets/characters/",
+    AVATAR_IMAGE_DIR: "assets/avatars/",
+    EFFECT_SPRINT_IMG: "assets/effects/sprint.png",
+    EFFECT_ABILITY_IMG: "assets/effects/ability.png"
+  },
+
+  // --------------------------------------------------------------------------
+  // [textConfig] 画面表示テキスト・ラベルの一元管理
+  // --------------------------------------------------------------------------
+  text: {
+    GAME_TITLE: "当てろ！競馬王",
+    GAME_SUBTITLE: "能力と特殊能力を見極めて1着を予想するオンライン競馬バトル！",
+    DISCLAIMER_POINTS: "※ゲーム内ポイントは仮想のものであり、換金・送金等の機能は一切ありません。",
+    STAT_LABELS: {
+      speed: "スピード",
+      stamina: "スタミナ",
+      accel: "加速力",
+      stability: "安定性"
+    },
+    VOTE_VISIBILITY_LABELS: {
+      public: "プレイヤー名＋予想馬を表示",
+      counts_only: "馬ごとの投票数のみ表示",
+      hidden: "投票情報を非表示"
+    },
+    RANKING_VISIBILITY_LABELS: {
+      all: "順位とポイントを表示",
+      rank_only: "順位のみ表示",
+      self_only: "自分のポイントのみ表示"
+    }
+  }
+};
+
+/**
+ * 設定値の安全検証関数（範囲外の数値が設定されていてもゲームが壊れないよう補正）
+ */
+function validateAndSanitizeConfig() {
+  const g = Config.game;
+  if (g.MIN_PLAYERS < 2) g.MIN_PLAYERS = 2;
+  if (g.MAX_PLAYERS > g.SYSTEM_MAX_PLAYERS_LIMIT) g.MAX_PLAYERS = g.SYSTEM_MAX_PLAYERS_LIMIT;
+  if (g.MIN_PLAYERS > g.MAX_PLAYERS) g.MIN_PLAYERS = g.MAX_PLAYERS;
+  if (g.TOTAL_RACES < 1) g.TOTAL_RACES = 1;
+  if (Config.race.ACTION_DISTANCE <= 0) Config.race.ACTION_DISTANCE = 10;
+  if (Config.ui.AVATAR_ICON_SIZE < 24) Config.ui.AVATAR_ICON_SIZE = 24;
+}
+validateAndSanitizeConfig();
+
+
+/* ============================================================================
+ * 2. データ管理モジュール (Data)
+ * 馬30頭、特殊能力30種、CPU11人、コース・天候のマスターデータ
+ * ============================================================================ */
+const Data = {
+  // --------------------------------------------------------------------------
+  // [abilities] 特殊能力30種の定義
+  // ※仕様書第15項の未確定パラメータ（発動確率・効果量・継続時間）は「仮設定」として一元管理
+  // --------------------------------------------------------------------------
+  abilities: {
+    "電光石火": {
+      id: "denkousekka",
+      name: "電光石火",
+      description: "スタート直後の加速を強化する。",
+      // 効果：スタート時の加速力加算値（仮設定）。目安範囲：15～40。
+      accelBonus: 28,
+      // 効果：スタート区間のアクション数（仮設定）。目安範囲：5～15。
+      durationActions: 10,
+      probability: 1.0,
+      takeshiPriority: 2 // たけし評価優先度（1:高, 2:中, 3:低）
+    },
+    "鉄人": {
+      id: "tetsujin",
+      name: "鉄人",
+      description: "長距離レースでスタミナ消費を軽減する。",
+      // 効果：長距離時のスタミナ消費倍率（仮設定）。目安範囲：0.65～0.85。
+      staminaCostMultiplier: 0.72,
+      probability: 1.0,
+      takeshiPriority: 1
+    },
+    "影の追撃": {
+      id: "kagenotsuigeki",
+      name: "影の追撃",
+      description: "順位が後方（3〜4位）の場合、終盤に能力を強化する。",
+      // 効果：終盤後方時のスピード補正（仮設定）。目安範囲：+2.0～+4.5。
+      speedBonus: 3.2,
+      accelBonus: 20,
+      probability: 1.0,
+      takeshiPriority: 2
+    },
+    "鉄壁の走り": {
+      id: "teppeki",
+      name: "鉄壁の走り",
+      description: "転倒せず、弱体化効果にも強い。",
+      preventFall: true,
+      debuffResistance: 0.5, // 弱体化効果を50%軽減（仮設定）
+      probability: 1.0,
+      takeshiPriority: 1
+    },
+    "黄金の末脚": {
+      id: "ougonnosueashi",
+      name: "黄金の末脚",
+      description: "最後の直線（残り25%）で大幅に加速する。",
+      speedBonus: 4.0,
+      accelBonus: 30,
+      probability: 1.0,
+      takeshiPriority: 1
+    },
+    "暴走機関車": {
+      id: "bousou",
+      name: "暴走機関車",
+      description: "一定確率で速度が急上昇するが、ペースを崩す（スタミナ急減/転倒率UP）可能性がある。",
+      // 効果：毎アクションの発動確率（仮設定）。目安範囲：0.05～0.15。
+      probability: 0.08,
+      speedBonus: 5.5,
+      staminaPenalty: 3.0,
+      durationActions: 6,
+      takeshiPriority: 3
+    },
+    "奇跡の一撃": {
+      id: "kiseki",
+      name: "奇跡の一撃",
+      description: "低確率で全能力が上昇する。",
+      // 効果：レース中盤以降での発動確率（仮設定）。目安範囲：0.03～0.10。
+      probability: 0.05,
+      speedBonus: 4.5,
+      accelBonus: 25,
+      durationActions: 15,
+      takeshiPriority: 3
+    },
+    "悪路の覇者": {
+      id: "akuro",
+      name: "悪路の覇者",
+      description: "雨天時や悪条件（坂道・サバイバル・スタミナ消費増）で能力が上昇する。",
+      speedBonus: 2.8,
+      accelBonus: 18,
+      probability: 1.0,
+      takeshiPriority: 2
+    },
+    "ロケットスタート": {
+      id: "rocket",
+      name: "ロケットスタート",
+      description: "序盤の加速が非常に強いが、長距離の終盤で弱くなる。",
+      earlyAccelBonus: 45,
+      earlySpeedBonus: 2.5,
+      lateLongPenaltySpeed: -3.0,
+      probability: 1.0,
+      takeshiPriority: 2
+    },
+    "オールラウンダー": {
+      id: "allrounder",
+      name: "オールラウンダー",
+      description: "コース・距離による不利を受けにくい（全能力底上げ）。",
+      speedBonus: 1.5,
+      accelBonus: 10,
+      probability: 1.0,
+      takeshiPriority: 1
+    },
+    "まさかの覚醒": {
+      id: "kakusei",
+      name: "まさかの覚醒",
+      description: "低確率で大幅に能力が上昇する。",
+      // 効果：発動確率（仮設定）。目安範囲：0.03～0.08。
+      probability: 0.04,
+      speedBonus: 6.5,
+      accelBonus: 35,
+      durationActions: 20,
+      takeshiPriority: 3
+    },
+    "絶対王者": {
+      id: "zettaiouja",
+      name: "絶対王者",
+      description: "終盤に2位以内なら能力が上昇する。",
+      speedBonus: 3.0,
+      accelBonus: 20,
+      probability: 1.0,
+      takeshiPriority: 1
+    },
+    "独走態勢": {
+      id: "dokusou",
+      name: "独走態勢",
+      description: "序盤（進行度15%〜40%）に先頭を取ると能力が上昇する。",
+      speedBonus: 2.8,
+      durationActions: 12,
+      probability: 1.0,
+      takeshiPriority: 2
+    },
+    "深夜の追撃": {
+      id: "shinyanotsuigeki",
+      name: "深夜の追撃",
+      description: "最後の直線で大きく加速する。",
+      speedBonus: 3.6,
+      accelBonus: 25,
+      probability: 1.0,
+      takeshiPriority: 1
+    },
+    "黄金比": {
+      id: "ougonhi",
+      name: "黄金比",
+      description: "大きな弱体化効果を受けにくい（スタミナ切れペナルティも軽減）。",
+      debuffResistance: 0.7,
+      mitigateOutOfStamina: true,
+      probability: 1.0,
+      takeshiPriority: 1
+    },
+    "追い風": {
+      id: "oikaze",
+      name: "追い風",
+      description: "晴天で能力上昇、雨天で能力低下。",
+      sunnySpeedBonus: 2.6,
+      rainySpeedPenalty: -2.2,
+      probability: 1.0,
+      takeshiPriority: 2
+    },
+    "無尽蔵": {
+      id: "mujinzou",
+      name: "無尽蔵",
+      description: "長距離レース終盤のスタミナを維持しやすい。",
+      staminaCostMultiplier: 0.65,
+      mitigateOutOfStamina: true,
+      probability: 1.0,
+      takeshiPriority: 1
+    },
+    "超速エンジン": {
+      id: "chousoku",
+      name: "超速エンジン",
+      description: "短距離で強力な加速を得るが、長距離で大きく失速する。",
+      shortSpeedBonus: 3.8,
+      shortAccelBonus: 30,
+      longSpeedPenalty: -3.5,
+      probability: 1.0,
+      takeshiPriority: 2
+    },
+    "不屈の闘志": {
+      id: "fukutsu",
+      name: "不屈の闘志",
+      description: "最終コーナー（進行度70%）で4位なら能力が上昇する。",
+      speedBonus: 4.2,
+      accelBonus: 25,
+      durationActions: 15,
+      probability: 1.0,
+      takeshiPriority: 2
+    },
+    "雨の貴公子": {
+      id: "amenokikoushi",
+      name: "雨の貴公子",
+      description: "雨天時に全能力が少し上昇する。",
+      speedBonus: 2.2,
+      accelBonus: 15,
+      probability: 1.0,
+      takeshiPriority: 2
+    },
+    "七色の走り": {
+      id: "nanairo",
+      name: "七色の走り",
+      description: "コース条件による能力低下を軽減する。",
+      debuffResistance: 0.6,
+      speedBonus: 1.2,
+      probability: 1.0,
+      takeshiPriority: 2
+    },
+    "青空の加速": {
+      id: "aozora",
+      name: "青空の加速",
+      description: "晴天時の序盤加速が強化される。",
+      accelBonus: 32,
+      speedBonus: 1.8,
+      durationActions: 12,
+      probability: 1.0,
+      takeshiPriority: 2
+    },
+    "大海の持久力": {
+      id: "taikai",
+      name: "大海の持久力",
+      description: "長距離レース終盤の残りスタミナが多くなる（終盤スタミナ回復＆消費減）。",
+      staminaCostMultiplier: 0.75,
+      lateStaminaRestore: 25,
+      probability: 1.0,
+      takeshiPriority: 1
+    },
+    "幸運の鐘": {
+      id: "kouunnokane",
+      name: "幸運の鐘",
+      description: "ランダムで少し能力が上昇する。",
+      probability: 0.12,
+      speedBonus: 2.2,
+      accelBonus: 15,
+      durationActions: 10,
+      takeshiPriority: 3
+    },
+    "芝の達人": {
+      id: "shibanotatsujin",
+      name: "芝の達人",
+      description: "芝コース（全標準コース）で安定性が上昇する。",
+      stabilityBonus: 20,
+      speedBonus: 1.0,
+      probability: 1.0,
+      takeshiPriority: 2
+    },
+    "予測不能": {
+      id: "yosokufunou",
+      name: "予測不能",
+      description: "能力が大きくランダム変動する。転倒リスクも高い。",
+      probability: 0.25,
+      fallMultiplier: 1.8,
+      durationActions: 5,
+      takeshiPriority: 3
+    },
+    "エンジン始動": {
+      id: "engine",
+      name: "エンジン始動",
+      description: "序盤は弱いが、レース中盤に通常能力へ戻りさらに伸びる。",
+      earlySpeedPenalty: -2.0,
+      midSpeedBonus: 2.2,
+      probability: 1.0,
+      takeshiPriority: 2
+    },
+    "一発逆転": {
+      id: "ippatsugyakuten",
+      name: "一発逆転",
+      description: "最終コーナー（進行度70%）で3位または4位なら能力が上昇する。",
+      speedBonus: 3.5,
+      accelBonus: 22,
+      durationActions: 15,
+      probability: 1.0,
+      takeshiPriority: 2
+    },
+    "幸運体質": {
+      id: "kouuntaishitsu",
+      name: "幸運体質",
+      description: "高確率で不利なイベント（転倒など）を回避する。",
+      evadeFallProbability: 0.75, // 転倒発生時に75%で回避（仮設定）
+      probability: 1.0,
+      takeshiPriority: 2
+    },
+    "限界突破": {
+      id: "genkaitoppa",
+      name: "限界突破",
+      description: "中盤に一時的に全能力が大幅上昇するが、その後スタミナを大きく消費する。",
+      speedBonus: 5.0,
+      accelBonus: 30,
+      durationActions: 10,
+      afterStaminaDrain: 35,
+      probability: 1.0,
+      takeshiPriority: 2
+    }
+  },
+
+  // --------------------------------------------------------------------------
+  // [horses] 登録馬30頭のマスターデータ
+  // 効果：馬の追加・削除・能力値変更はここを編集するだけで全体に反映されます。
+  // 目安範囲：各能力値は 0～100。
+  // --------------------------------------------------------------------------
+  horses: [
+    { id: "h01", name: "サンダーボルト", speed: 94, stamina: 68, accel: 85, stability: 88, ability: "電光石火", color: "#F44336" },
+    { id: "h02", name: "アイアンキング", speed: 72, stamina: 98, accel: 62, stability: 95, ability: "鉄人", color: "#607D8B" },
+    { id: "h03", name: "ブラックファントム", speed: 82, stamina: 78, accel: 99, stability: 72, ability: "影の追撃", color: "#37474F" },
+    { id: "h04", name: "スノーホワイト", speed: 78, stamina: 82, accel: 76, stability: 100, ability: "鉄壁の走り", color: "#90A4AE" },
+    { id: "h05", name: "ゴールデンフラッシュ", speed: 75, stamina: 85, accel: 90, stability: 80, ability: "黄金の末脚", color: "#FFB300" },
+    { id: "h06", name: "デンジャーゾーン", speed: 97, stamina: 72, accel: 93, stability: 35, ability: "暴走機関車", color: "#D32F2F" },
+    { id: "h07", name: "ミラクルスター", speed: 80, stamina: 80, accel: 80, stability: 65, ability: "奇跡の一撃", color: "#AB47BC" },
+    { id: "h08", name: "マッスルタイタン", speed: 83, stamina: 90, accel: 70, stability: 92, ability: "悪路の覇者", color: "#795548" },
+    { id: "h09", name: "ハヤブサスピリット", speed: 96, stamina: 48, accel: 88, stability: 85, ability: "ロケットスタート", color: "#0288D1" },
+    { id: "h10", name: "エターナルロード", speed: 86, stamina: 86, accel: 84, stability: 90, ability: "オールラウンダー", color: "#00897B" },
+    { id: "h11", name: "ポンコツダッシュ", speed: 55, stamina: 60, accel: 45, stability: 40, ability: "まさかの覚醒", color: "#8D6E63" },
+    { id: "h12", name: "キングオブレジェンド", speed: 96, stamina: 94, accel: 95, stability: 96, ability: "絶対王者", color: "#FBC02D" },
+    { id: "h13", name: "フレイムランナー", speed: 98, stamina: 55, accel: 91, stability: 76, ability: "独走態勢", color: "#E64A19" },
+    { id: "h14", name: "ナイトストーム", speed: 77, stamina: 96, accel: 97, stability: 68, ability: "深夜の追撃", color: "#303F9F" },
+    { id: "h15", name: "ゴールドラッシュ", speed: 86, stamina: 86, accel: 86, stability: 86, ability: "黄金比", color: "#FFA000" },
+    { id: "h16", name: "シルバーウィンド", speed: 90, stamina: 75, accel: 92, stability: 70, ability: "追い風", color: "#78909C" },
+    { id: "h17", name: "グランドキャニオン", speed: 65, stamina: 100, accel: 72, stability: 96, ability: "無尽蔵", color: "#5D4037" },
+    { id: "h18", name: "スピードスター", speed: 100, stamina: 35, accel: 100, stability: 80, ability: "超速エンジン", color: "#00ACC1" },
+    { id: "h19", name: "ブレイブハート", speed: 82, stamina: 83, accel: 91, stability: 85, ability: "不屈の闘志", color: "#C2185B" },
+    { id: "h20", name: "ミスティックレイン", speed: 79, stamina: 88, accel: 81, stability: 90, ability: "雨の貴公子", color: "#3949AB" },
+    { id: "h21", name: "レインボーロード", speed: 82, stamina: 80, accel: 84, stability: 86, ability: "七色の走り", color: "#EC407A" },
+    { id: "h22", name: "ブルースカイ", speed: 88, stamina: 78, accel: 79, stability: 83, ability: "青空の加速", color: "#29B6F6" },
+    { id: "h23", name: "オーシャンブルー", speed: 75, stamina: 93, accel: 78, stability: 91, ability: "大海の持久力", color: "#0277BD" },
+    { id: "h24", name: "フォーチュンベル", speed: 84, stamina: 82, accel: 88, stability: 70, ability: "幸運の鐘", color: "#FDD835" },
+    { id: "h25", name: "グリーンフィールド", speed: 80, stamina: 85, accel: 82, stability: 95, ability: "芝の達人", color: "#43A047" },
+    { id: "h26", name: "カオスメーカー", speed: 90, stamina: 70, accel: 95, stability: 20, ability: "予測不能", color: "#8E24AA" },
+    { id: "h27", name: "スロースターター", speed: 89, stamina: 85, accel: 94, stability: 82, ability: "エンジン始動", color: "#FB8C00" },
+    { id: "h28", name: "シャドウブレイカー", speed: 88, stamina: 80, accel: 98, stability: 75, ability: "一発逆転", color: "#512DA8" },
+    { id: "h29", name: "ラッキーボーイ", speed: 70, stamina: 75, accel: 70, stability: 75, ability: "幸運体質", color: "#7CB342" },
+    { id: "h30", name: "オーバーヒート", speed: 99, stamina: 45, accel: 96, stability: 55, ability: "限界突破", color: "#F4511E" }
+  ],
+
+  // --------------------------------------------------------------------------
+  // [characters] CPUキャラクター11人のマスターデータ
+  // --------------------------------------------------------------------------
+  characters: [
+    { id: "cpu_01", name: "主人公", personality: "慎重派", pronoun: "僕", strategy: "hero", avatarId: "avatar_05", desc: "全能力と特殊能力をバランスよく分析する" },
+    { id: "cpu_02", name: "たけし", personality: "競争派", pronoun: "オレ", strategy: "takeshi", avatarId: "avatar_28", desc: "強力な特殊能力を持つ馬を最優先で狙う" },
+    { id: "cpu_03", name: "ひなた", personality: "慎重派", pronoun: "うち", strategy: "hinata", avatarId: "avatar_12", desc: "スタミナと安定性が高い堅実な馬を好む" },
+    { id: "cpu_04", name: "あやね", personality: "気分屋", pronoun: "あたし", strategy: "ayane", avatarId: "avatar_11", desc: "直感と気分で完全ランダムに予想する" },
+    { id: "cpu_05", name: "つばさ", personality: "普通派", pronoun: "俺", strategy: "tsubasa", avatarId: "avatar_14", desc: "コースの重要能力を重視しつつ総合力で選ぶ" },
+    { id: "cpu_06", name: "莉愛", personality: "普通派", pronoun: "あたし", strategy: "ria", avatarId: "avatar_22", desc: "コースの重要能力が最も高い馬をピンポイントで狙う" },
+    { id: "cpu_07", name: "沙良", personality: "慎重派", pronoun: "わたし", strategy: "sara", avatarId: "avatar_24", desc: "転倒しにくい安定性重視の予想をする" },
+    { id: "cpu_08", name: "翔平", personality: "普通派", pronoun: "僕", strategy: "shohei", avatarId: "avatar_23", desc: "4つの基本能力の合計値が最も高い馬を選ぶ" },
+    { id: "cpu_09", name: "樹里", personality: "競争派", pronoun: "わたし", strategy: "juri", avatarId: "avatar_27", desc: "スピードと加速力に優れた快速馬を好む" },
+    { id: "cpu_10", name: "一平", personality: "大胆派", pronoun: "俺", strategy: "ippei", avatarId: "avatar_25", desc: "あえて1番人気を避け、総合力2番手の馬を狙う" },
+    { id: "cpu_11", name: "拓真", personality: "競争派", pronoun: "オレ", strategy: "takuma", avatarId: "avatar_26", desc: "スタートとスプリントの加速力を重視する" }
+  ],
+
+  // --------------------------------------------------------------------------
+  // [personalityModifiers] CPU性格による賭けポイント補正（仕様8-5）
+  // --------------------------------------------------------------------------
+  personalityModifiers: {
+    "慎重派": -100,
+    "普通派": 0,
+    "競争派": 100,
+    "大胆派": 200,
+    "気分屋": "RANDOM" // -100, 0, +100, +200 からランダム
+  },
+
+  // --------------------------------------------------------------------------
+  // [courses] コース距離・天候・コースタイプ・特殊効果の定義
+  // --------------------------------------------------------------------------
+  distances: [
+    { id: "short", name: "短距離", meters: 500 },
+    { id: "middle", name: "中距離", meters: 1000 },
+    { id: "long", name: "長距離", meters: 1500 }
+  ],
+  weathers: [
+    { id: "sunny", name: "晴れ", icon: "☀️", bgTop: "#4FC3F7", bgBottom: "#B3E5FC" },
+    { id: "cloudy", name: "曇り", icon: "☁️", bgTop: "#90A4AE", bgBottom: "#CFD8DC" },
+    { id: "rainy", name: "雨", icon: "☔", bgTop: "#546E7A", bgBottom: "#78909C" }
+  ],
+  courseTypes: [
+    { id: "flat", name: "平坦", keyStats: ["speed"], desc: "スピードが重要になる王道コース" },
+    { id: "slope", name: "坂道", keyStats: ["stability"], desc: "アップダウンが激しく安定性が問われる" },
+    { id: "accel", name: "加速", keyStats: ["accel"], desc: "ダッシュ力と加速力が勝敗を分ける" },
+    { id: "endurance", name: "持久", keyStats: ["stamina"], desc: "スタミナ配分が鍵を握るタフなコース" },
+    { id: "technical", name: "テクニカル", keyStats: ["stability", "accel"], desc: "安定性と加速力の両立が必要" },
+    { id: "speed_type", name: "スピード", keyStats: ["speed", "accel"], desc: "最高速と加速力が試される超高速馬場" },
+    { id: "survival", name: "サバイバル", keyStats: ["stamina", "stability"], desc: "スタミナと安定性が求められる過酷な馬場" }
+  ],
+  specialCourseEffects: [
+    { id: "none", name: "標準コンディション", desc: "特殊なコース効果はありません。" },
+    { id: "disable_ability", name: "特殊能力無効化", desc: "全馬の特殊能力が発動しない純粋な能力勝負！" },
+    { id: "heavy_stamina", name: "スタミナ消費増加", desc: "馬場が重く、全馬のスタミナ消費量が増加する！" },
+    { id: "max_best_stat", name: "最長能力強化", desc: "各馬の基本能力4種のうち最も高い1つが100になる！" }
+  ]
+};
+
+
+/* ============================================================================
+ * 3. 保存処理モジュール (Storage)
+ * localStorageを使用して前回のルーム設定やプレイヤープロフィールを保存・復元
+ * ============================================================================ */
+const Storage = {
+  KEYS: {
+    ROOM_SETTINGS: "keiba_king_room_settings_v1",
+    PLAYER_PROFILE: "keiba_king_player_profile_v1"
+  },
+
+  saveRoomSettings(settings) {
+    try {
+      localStorage.setItem(this.KEYS.ROOM_SETTINGS, JSON.stringify(settings));
+    } catch (e) {
+      console.warn("ルーム設定の保存に失敗しました:", e);
+    }
+  },
+
+  loadRoomSettings() {
+    try {
+      const raw = localStorage.getItem(this.KEYS.ROOM_SETTINGS);
+      if (raw) return JSON.parse(raw);
+    } catch (e) {
+      console.warn("ルーム設定の読み込みに失敗しました:", e);
+    }
+    return {
+      maxPlayers: 8,
+      predictionTimeSec: 60,
+      betMode: "free", // "fixed" | "free"
+      fixedStake: 300,
+      minStake: 100,
+      maxStake: 1000,
+      dummyVotesPerHorse: 1,
+      showKeyStats: true,
+      voteVisibility: "public", // "public" | "counts_only" | "hidden"
+      rankingVisibility: "all", // "all" | "rank_only" | "self_only"
+      maxSprints: 2 // 0, 1, 2, 3
+    };
+  },
+
+  savePlayerProfile(profile) {
+    try {
+      localStorage.setItem(this.KEYS.PLAYER_PROFILE, JSON.stringify(profile));
+    } catch (e) {
+      console.warn("プレイヤープロフィールの保存に失敗しました:", e);
+    }
+  },
+
+  loadPlayerProfile() {
+    try {
+      const raw = localStorage.getItem(this.KEYS.PLAYER_PROFILE);
+      if (raw) return JSON.parse(raw);
+    } catch (e) {
+      console.warn("プレイヤープロフィールの読み込みに失敗しました:", e);
+    }
+    return {
+      name: "プレイヤー1",
+      avatarId: "avatar_01"
+    };
+  }
+};
+
+
+/* ============================================================================
+ * 4. アバター管理＆アニメ風SVG生成モジュール (AvatarEngine)
+ * 約40種類のアニメ調キャラクターアバターを一元管理・生成（外部画像差し替え対応）
+ * ============================================================================ */
+const AvatarEngine = {
+  // 効果：選択可能なアバターの一覧を管理する（40種類）。
+  // 目安範囲：20～60種類。
+  // 注意：外部画像ファイルを assets/avatars/ に配置した場合は自動読み込みされ、未配置時は内蔵アニメSVGが描画されます。
+  AVATAR_LIST: Array.from({ length: 40 }, (_, i) => {
+    const num = String(i + 1).padStart(2, "0");
+    return {
+      id: `avatar_${num}`,
+      name: `アバター ${num}`,
+      image: `${Config.assets.AVATAR_IMAGE_DIR}avatar_${num}.png`,
+      seed: i + 1
+    };
+  }),
+
+  // 40種類の個性豊かなアニメ風デザインレシピ（髪色・目の色・髪型・表情・服装・アクセサリ）
+  _palettes: [
+    { hair: "#3B82F6", eye: "#1D4ED8", skin: "#FFE4D6", shirt: "#FFFFFF", style: 0, expr: 0, acc: 1 },
+    { hair: "#EF4444", eye: "#B91C1C", skin: "#FFDFC8", shirt: "#1E293B", style: 1, expr: 1, acc: 2 },
+    { hair: "#F59E0B", eye: "#059669", skin: "#FFE8D9", shirt: "#FEF3C7", style: 2, expr: 0, acc: 3 },
+    { hair: "#EC4899", eye: "#7C3AED", skin: "#FFE4E1", shirt: "#FCE7F3", style: 3, expr: 1, acc: 4 },
+    { hair: "#1E293B", eye: "#242968", skin: "#FDE2D2", shirt: "#3B82F6", style: 4, expr: 0, acc: 0 },
+    { hair: "#8B5CF6", eye: "#DB2777", skin: "#FFE6DA", shirt: "#EDE9FE", style: 5, expr: 1, acc: 5 },
+    { hair: "#10B981", eye: "#D97706", skin: "#FFE5D4", shirt: "#ECFDF5", style: 6, expr: 0, acc: 1 },
+    { hair: "#64748B", eye: "#2563EB", skin: "#F8DFD0", shirt: "#334155", style: 7, expr: 4, acc: 2 },
+    { hair: "#F97316", eye: "#16A34A", skin: "#FFE3D0", shirt: "#FFF7ED", style: 2, expr: 1, acc: 0 },
+    { hair: "#06B6D4", eye: "#4F46E5", skin: "#FFE8DC", shirt: "#CFFAFE", style: 8, expr: 0, acc: 3 },
+    { hair: "#78350F", eye: "#755F12", skin: "#FFE3D0", shirt: "#27B832", style: 9, expr: 3, acc: 4 },
+    { hair: "#E11D48", eye: "#094068", skin: "#FFE4D8", shirt: "#1F2937", style: 3, expr: 0, acc: 5 },
+    { hair: "#FBBF24", eye: "#2563EB", skin: "#FFE9DC", shirt: "#60A5FA", style: 0, expr: 0, acc: 1 },
+    { hair: "#302D5E", eye: "#65600D", skin: "#FDE0CE", shirt: "#273828", style: 4, expr: 4, acc: 0 },
+    { hair: "#14B8A6", eye: "#E11D48", skin: "#FFE5D8", shirt: "#111827", style: 5, expr: 1, acc: 2 },
+    { hair: "#D946EF", eye: "#0284C7", skin: "#FFE6E0", shirt: "#FAE8FF", style: 6, expr: 2, acc: 3 },
+    { hair: "#334155", eye: "#10B981", skin: "#F6D5C0", shirt: "#F8FAFC", style: 1, expr: 0, acc: 4 },
+    { hair: "#FB7185", eye: "#4338CA", skin: "#FFE4D6", shirt: "#FFF1F2", style: 7, expr: 1, acc: 5 },
+    { hair: "#84CC16", eye: "#B45309", skin: "#FFE8D6", shirt: "#ECFCCB", style: 8, expr: 0, acc: 0 },
+    { hair: "#0EA5E9", eye: "#DC2626", skin: "#FDE2D2", shirt: "#0F172A", style: 9, expr: 4, acc: 1 },
+    { hair: "#553D1B", eye: "#1F351E", skin: "#FFE4D6", shirt: "#74BCE7", style: 0, expr: 1, acc: 0 },
+    { hair: "#6B2B15", eye: "#45160C", skin: "#FFE3D0", shirt: "#FF8080", style: 2, expr: 1, acc: 2 },
+    { hair: "#382F1A", eye: "#2B1D19", skin: "#FFE8D9", shirt: "#0023B4", style: 0, expr: 0, acc: 0 },
+    { hair: "#C17E76", eye: "#5B2B38", skin: "#FFE3D0", shirt: "#6186B1", style: 9, expr: 0, acc: 2 },
+    { hair: "#423624", eye: "#453C39", skin: "#FDE2D2", shirt: "#1B125B", style: 4, expr: 4, acc: 0 },
+    { hair: "#88502E", eye: "#4B2D21", skin: "#FFE6DA", shirt: "#919191", style: 0, expr: 1, acc: 5 },
+    { hair: "#BB8954", eye: "#55471D", skin: "#FFE5D4", shirt: "#62390A", style: 5, expr: 1, acc: 2 },
+    { hair: "#91693A", eye: "#483C17", skin: "#F8DFD0", shirt: "#F1DA00", style: 0, expr: 1, acc: 0 },
+    { hair: "#D89C26", eye: "#554208", skin: "#FFE3D0", shirt: "#E7A98E", style: 3, expr: 1, acc: 2 },
+    { hair: "#CAB6FF", eye: "#77177B", skin: "#FFE3D0", shirt: "#F44F4F", style: 6, expr: 4, acc: 2 },
+    { hair: "#581321", eye: "#725812", skin: "#FFE3D0", shirt: "#334E91", style: 9, expr: 0, acc: 0 },
+    { hair: "#CB9A6A", eye: "#782E4F", skin: "#FFE3D0", shirt: "#FFC6E0", style: 2, expr: 0, acc: 0 },
+    { hair: "#303152", eye: "#5C457B", skin: "#FFE9DC", shirt: "#F4F4F4", style: 9, expr: 1, acc: 0 },
+    { hair: "#2E9ECE", eye: "#55412E", skin: "#FDE0CE", shirt: "#F46540", style: 4, expr: 1, acc: 0 },
+    { hair: "#FF6320", eye: "#58431F", skin: "#FFE5D8", shirt: "#A28EBB", style: 9, expr: 2, acc: 2 },
+    { hair: "#3F3B36", eye: "#321815", skin: "#FFE3D0", shirt: "#6CCCFF", style: 5, expr: 3, acc: 4 },
+    { hair: "#F480FF", eye: "#1E284B", skin: "#F6D5C0", shirt: "#424242", style: 2, expr: 0, acc: 1 },
+    { hair: "#E1D13E", eye: "#4338CA", skin: "#FFE4D6", shirt: "#FFF1F2", style: 7, expr: 1, acc: 5 },
+    { hair: "#D8C891", eye: "#005AC4", skin: "#FFE3D0", shirt: "#C5DEBD", style: 8, expr: 0, acc: 0 },
+    { hair: "#A5A5A5", eye: "#000000", skin: "#A5A5A5", shirt: "#A5A5A5", style: 1, expr: 2, acc: 0 },
+  ],
+
+  getAvatarById(avatarId) {
+    return this.AVATAR_LIST.find(a => a.id === avatarId) || this.AVATAR_LIST[0];
+  },
+
+  /**
+   * アニメ調キャラクターSVG文字列を生成（40種それぞれ異なる髪型・表情・配色）
+   */
+  generateAnimeAvatarSvg(avatarId) {
+    const idx = Math.max(0, this.AVATAR_LIST.findIndex(a => a.id === avatarId));
+    const base = this._palettes[idx % this._palettes.length];
+    const variant = Math.floor(idx / this._palettes.length); // 0 or 1
+
+    const bgColors = ["#DBEAFE", "#FCE7F3", "#FEF3C7", "#DCFCE7", "#EDE9FE", "#E0F2FE", "#FFEDD5", "#F1F5F9"];
+    const bg = bgColors[idx % bgColors.length];
+    const hair = variant === 0 ? base.hair : this._shiftColor(base.hair, idx * 25);
+    const eye = variant === 0 ? base.eye : this._shiftColor(base.eye, idx * 40);
+    const shirt = variant === 0 ? base.shirt : "#3B82F6";
+    const style = (base.style + variant * 3) % 10;
+    const expr = (base.expr + variant) % 5;
+    const acc = (base.acc + variant * 2) % 6;
+
+    // 後ろ髪バリエーション
+    let backHair = "";
+    if (style === 2 || style === 5 || style === 8) {
+      // ロングヘア
+      backHair = `<path d="M22,42 Q16,75 24,95 L76,95 Q84,75 78,42 Z" fill="${hair}" />`;
+    } else if (style === 3 || style === 6) {
+      // ツインテール
+      backHair = `
+        <path d="M26,38 Q8,55 14,88 Q24,84 28,60 Z" fill="${hair}" />
+        <path d="M74,38 Q92,55 86,88 Q76,84 72,60 Z" fill="${hair}" />
+      `;
+    } else if (style === 9) {
+      // ポニーテール
+      backHair = `<path d="M68,26 Q92,32 88,68 Q76,62 70,42 Z" fill="${hair}" />`;
+    }
+
+    // 前髪バリエーション
+    let frontHair = "";
+    if (style % 3 === 0) {
+      // 爽やかショートバング
+      frontHair = `<path d="M24,44 Q24,16 50,16 Q76,16 76,44 Q68,30 60,40 Q50,26 42,41 Q32,29 24,44 Z" fill="${hair}" />`;
+    } else if (style % 3 === 1) {
+      // クール斜め前髪
+      frontHair = `<path d="M23,46 Q22,15 50,15 Q78,15 77,46 Q64,34 52,44 Q38,32 23,46 Z" fill="${hair}" />`;
+    } else {
+      // ぱっつん＆サイドヘア
+      frontHair = `
+        <path d="M24,45 Q24,16 50,16 Q76,16 76,45 L68,37 L58,39 L50,36 L42,39 L32,37 Z" fill="${hair}" />
+        <path d="M24,40 L22,68 L29,64 L30,44 Z" fill="${hair}" />
+        <path d="M76,40 L78,68 L71,64 L70,44 Z" fill="${hair}" />
+      `;
+    }
+
+    // 目の描画（アニメ調のハイライト入り大きな瞳）
+    let eyes = "";
+    if (expr === 0 || expr === 1) {
+      // パッチリ瞳
+      eyes = `
+        <ellipse cx="39" cy="52" rx="4.5" ry="5.5" fill="${eye}" />
+        <circle cx="37.5" cy="50" r="1.8" fill="#FFFFFF" />
+        <ellipse cx="61" cy="52" rx="4.5" ry="5.5" fill="${eye}" />
+        <circle cx="59.5" cy="50" r="1.8" fill="#FFFFFF" />
+      `;
+    } else if (expr === 2 || expr === 3) {
+      // ウインク
+      eyes = `
+        <ellipse cx="39" cy="52" rx="4.5" ry="5.5" fill="${eye}" />
+        <circle cx="37.5" cy="50" r="1.8" fill="#FFFFFF" />
+        <path d="M56,52 Q61,48 66,52" stroke="#334155" stroke-width="2.5" fill="none" stroke-linecap="round" />
+      `;
+    } else {
+      // クールジト目
+      eyes = `
+        <path d="M34,49 L44,50" stroke="#334155" stroke-width="2.5" stroke-linecap="round" />
+        <ellipse cx="39" cy="53" rx="4.2" ry="4" fill="${eye}" />
+        <circle cx="38" cy="51.5" r="1.4" fill="#FFFFFF" />
+        <path d="M56,50 L66,49" stroke="#334155" stroke-width="2.5" stroke-linecap="round" />
+        <ellipse cx="61" cy="53" rx="4.2" ry="4" fill="${eye}" />
+        <circle cx="60" cy="51.5" r="1.4" fill="#FFFFFF" />
+      `;
+    }
+
+    // 口の描画
+    let mouth = "";
+    if (expr === 0 || expr === 3) {
+      mouth = `<path d="M45,64 Q50,69 55,64" stroke="#E11D48" stroke-width="2.2" fill="none" stroke-linecap="round" />`;
+    } else if (expr === 1) {
+      mouth = `<path d="M44,63 Q50,72 56,63 Z" fill="#FB7185" />`;
+    } else if (expr === 2) {
+      mouth = `<path d="M45,64 Q48,67 50,64 Q52,67 55,64" stroke="#E11D48" stroke-width="2" fill="none" stroke-linecap="round" />`;
+    } else {
+      mouth = `<path d="M46,65 L54,64" stroke="#475569" stroke-width="2.2" stroke-linecap="round" />`;
+    }
+
+    // アクセサリ（キャップ・ヘアピン・メガネ・ヘッドホン等）
+    let accessory = "";
+    if (acc === 1) {
+      // ジョッキー風キャップのツバ
+      accessory = `<path d="M26,27 Q50,14 74,27 Q50,22 26,27 Z" fill="#FFD54F" stroke="#F59E0B" stroke-width="1.5" />`;
+    } else if (acc === 2) {
+      // スターピン
+      accessory = `<circle cx="69" cy="36" r="3.5" fill="#FFD54F" stroke="#FFFFFF" stroke-width="1" />`;
+    } else if (acc === 3) {
+      // アンダーリムメガネ
+      
+    } else if (acc === 4) {
+      // リボン・ヘッドドレス
+      accessory = `<polygon points="26,26 34,31 28,36" fill="#F43F5E" />`;
+    }
+
+    return `
+      <svg viewBox="0 0 100 100" class="w-full h-full rounded-full overflow-hidden" xmlns="http://www.w3.org/2000/svg">
+        <rect width="100" height="100" fill="${bg}" />
+        ${backHair}
+        <!-- 体・衣装 -->
+        <path d="M22,98 Q26,76 50,76 Q74,76 78,98 Z" fill="${shirt}" stroke="#CBD5E1" stroke-width="1.5" />
+        <path d="M42,76 L50,86 L58,76" fill="#FFD54F" />
+        <!-- 首 -->
+        <rect x="44" y="68" width="12" height="12" rx="4" fill="${base.skin}" />
+        <!-- 輪郭（アニメ調の丸みのある顎） -->
+        <path d="M27,42 Q27,70 50,72 Q73,70 73,42 Q73,22 50,22 Q27,22 27,42 Z" fill="${base.skin}" />
+        <!-- チーク -->
+        <ellipse cx="33" cy="59" rx="4" ry="2.2" fill="#FDA4AF" opacity="0.6" />
+        <ellipse cx="67" cy="59" rx="4" ry="2.2" fill="#FDA4AF" opacity="0.6" />
+        ${eyes}
+        ${mouth}
+        ${frontHair}
+        ${accessory}
+      </svg>
+    `;
+  },
+
+  _shiftColor(hex, degree) {
+    // 簡易色相バリエーション生成
+    const colors = ["#2563EB", "#DC2626", "#D97706", "#059669", "#7C3AED", "#DB2777", "#0891B2", "#4F46E5", "#EA580C", "#334155"];
+    return colors[Math.abs(degree) % colors.length];
+  },
+
+  /**
+   * アバターHTML要素を生成（外部画像が存在すれば表示、無ければアニメSVGに自動フォールバック）
+   */
+  renderAvatarHtml(avatarId, sizePx = Config.ui.AVATAR_ICON_SIZE, isDisqualified = false, isHost = false) {
+    const avatar = this.getAvatarById(avatarId);
+    const svgFallback = encodeURIComponent(this.generateAnimeAvatarSvg(avatar.id));
+    const filterClass = isDisqualified ? "grayscale brightness-50" : "";
+
+    return `
+      <div class="relative inline-flex items-center justify-center rounded-full shrink-0 shadow-sm border-2 border-white bg-blue-50 overflow-hidden"
+           style="width: ${sizePx}px; height: ${sizePx}px;">
+        <img src="${avatar.image}"
+             alt="${avatar.name}"
+             class="w-full h-full object-cover ${filterClass}"
+             onerror="this.onerror=null; this.src='data:image/svg+xml;utf8,${svgFallback}';" />
+        ${isDisqualified ? `
+          <div class="absolute inset-0 flex items-center justify-center bg-black/50 text-white font-black text-[10px] tracking-tighter">
+            失格
+          </div>
+        ` : ""}
+        ${isHost && !isDisqualified ? `
+          <div class="absolute -bottom-0.5 -right-0.5 bg-yellow-400 text-slate-900 rounded-full w-4 h-4 flex items-center justify-center text-[9px] font-black border border-white shadow" title="ルーム管理者">
+            👑
+          </div>
+        ` : ""}
+      </div>
+    `;
+  }
+};
+
+
+/* ============================================================================
+ * 5. レースシミュレーションモジュール (RaceCore)
+ * 仕様書第3・4・5章に基づく物理・スタミナ・転倒・スプリント・特殊能力の完全計算
+ * ============================================================================ */
+const RaceCore = {
+  // 再現可能な乱数生成器（seed指定時は線形合同法、未指定時はMath.random）
+  _seed: null,
+  initRng(seed) {
+    this._seed = seed;
+  },
+  random(min = 0, max = 1) {
+    let r;
+    if (this._seed !== null && this._seed !== undefined) {
+      this._seed = (this._seed * 9301 + 49297) % 233280;
+      r = this._seed / 233280;
+    } else {
+      r = Math.random();
+    }
+    return min + r * (max - min);
+  },
+
+  /**
+   * 重要能力補正の計算（仕様4-4）
+   * correctedValue = value + (value - 50) / 2
+   * 上限・下限なし（0未満、100超過も許容）
+   */
+  applyKeyStatCorrection(value, isKeyStat) {
+    if (!isKeyStat) return value;
+    return value + (value - 50) / 2;
+  },
+
+  /**
+   * 出走馬のレース用有効能力値を算出（コース補正・特殊コース効果を反映、元データは不変）
+   */
+  computeEffectiveBaseStats(horse, courseCondition) {
+    let baseStats = {
+      speed: horse.speed,
+      stamina: horse.stamina,
+      accel: horse.accel,
+      stability: horse.stability
+    };
+
+    // 特殊コース効果3：最長能力強化（基本能力4種のうち最も高い1つを100にする。同率ならランダム1つ）
+    if (courseCondition.specialEffect.id === "max_best_stat") {
+      const keys = ["speed", "stamina", "accel", "stability"];
+      let maxVal = -Infinity;
+      keys.forEach(k => { if (baseStats[k] > maxVal) maxVal = baseStats[k]; });
+      const topKeys = keys.filter(k => baseStats[k] === maxVal);
+      const chosenKey = topKeys[Math.floor(this.random(0, topKeys.length))];
+      baseStats[chosenKey] = 100;
+    }
+
+    // 重要能力補正の適用
+    const keyStats = courseCondition.courseType.keyStats;
+    const effective = {
+      speed: this.applyKeyStatCorrection(baseStats.speed, keyStats.includes("speed")),
+      stamina: this.applyKeyStatCorrection(baseStats.stamina, keyStats.includes("stamina")),
+      accel: this.applyKeyStatCorrection(baseStats.accel, keyStats.includes("accel")),
+      stability: this.applyKeyStatCorrection(baseStats.stability, keyStats.includes("stability"))
+    };
+
+    return effective;
+  },
+
+  /**
+   * 初期スタミナの計算（仕様5-3）
+   */
+  calculateInitialStamina(effectiveStamina) {
+    return Config.race.BASE_STAMINA + effectiveStamina * (100 / (1 * 100));
+  },
+
+  /**
+   * 通常速度の計算（仕様5-4）
+   */
+  calculateNormalSpeed(effectiveSpeed) {
+    const speed = Config.race.BASE_SPEED + effectiveSpeed * (10 / (Config.race.SPEED_DIVISOR * 100));
+    return Math.max(Config.race.MIN_SPEED_FLOOR, speed);
+  },
+
+  /**
+   * 1アクションあたりの速度上昇量（加速）の計算（仕様5-5）
+   */
+  calculateAcceleration(effectiveAccel, bonusAccel = 0) {
+    const totalAccel = effectiveAccel + bonusAccel;
+    return Math.max(0.1, Config.race.BASE_ACCELERATION + totalAccel * (0.5 / (Config.race.ACCEL_DIVISOR * 100)));
+  },
+
+  /**
+   * 1アクションあたりのスタミナ消費量の計算（仕様5-6）
+   */
+  calculateStaminaConsumption(courseCondition, multiplier = 1.0) {
+    const rnd = this.random(Config.race.STAMINA_RANDOM_MIN, Config.race.STAMINA_RANDOM_MAX);
+    let cost = Config.race.BASE_STAMINA_CONSUMPTION * rnd * multiplier;
+    if (courseCondition.specialEffect.id === "heavy_stamina") {
+      cost *= Config.race.HEAVY_COURSE_STAMINA_MULTIPLIER;
+    }
+    return cost;
+  },
+
+  /**
+   * 1アクションあたりの転倒確率（%）の計算（仕様5-8）
+   */
+  calculateFallProbability(effectiveStability, multiplier = 1.0) {
+    const prob = (Config.race.BASE_FALL_PROBABILITY_PERCENT - effectiveStability * (0.5 / 1.25 / 100)) * multiplier;
+    return Math.max(0, prob);
+  },
+
+  /**
+   * 各馬の初期レース状態を構築
+   */
+  initializeHorseState(horse, laneIndex, courseCondition) {
+    const effective = this.computeEffectiveBaseStats(horse, courseCondition);
+    const maxStamina = this.calculateInitialStamina(effective.stamina);
+    return {
+      laneIndex,
+      horse,
+      effective,
+      distance: 0,
+      currentSpeed: 0,
+      stamina: maxStamina,
+      maxStamina,
+      elapsedTime: 0,
+      finishTime: null,
+      finished: false,
+      isStartingAccel: true,
+      fallRemainingTime: 0,
+      sprintRemainingTime: 0,
+      sprintCount: 0,
+      activeEffects: [], // { name, speedBonus, accelBonus, stabilityBonus, remainingActions }
+      triggeredOnce: {}, // 1回限り発動フラグ
+      timeline: [] // アニメーション再生用スナップショット配列
+    };
+  },
+
+  /**
+   * 特殊能力の条件判定・発動・効果適用・期限切れ解除（仕様3-2）
+   */
+  processSpecialAbility(state, actionIndex, totalActions, currentRank, courseCondition) {
+    // 期限切れ効果の削除 (removeExpiredAbilityEffect)
+    state.activeEffects = state.activeEffects
+      .map(eff => ({ ...eff, remainingActions: eff.remainingActions - 1 }))
+      .filter(eff => eff.remainingActions > 0);
+
+    // 特殊能力無効化コースの場合は何もしない
+    if (courseCondition.specialEffect.id === "disable_ability") {
+      return { speedBonus: 0, accelBonus: 0, stabilityBonus: 0, staminaMult: 1.0, preventFall: false, evadeFallProb: 0, mitigateStamina: false, activeAbilityName: null };
+    }
+
+    const abName = state.horse.ability;
+    const ab = Data.abilities[abName];
+    if (!ab) {
+      return { speedBonus: 0, accelBonus: 0, stabilityBonus: 0, staminaMult: 1.0, preventFall: false, evadeFallProb: 0, mitigateStamina: false, activeAbilityName: null };
+    }
+
+    const progress = actionIndex / totalActions;
+    const isLong = courseCondition.distance.meters >= 1500;
+    const isShort = courseCondition.distance.meters <= 500;
+    const isRainy = courseCondition.weather.id === "rainy";
+    const isSunny = courseCondition.weather.id === "sunny";
+
+    let instantSpeed = 0;
+    let instantAccel = 0;
+    let instantStability = 0;
+    let staminaMult = 1.0;
+    let preventFall = false;
+    let evadeFallProb = 0;
+    let mitigateStamina = false;
+    let activeAbilityName = null;
+
+    // 条件チェック＆発動処理 (checkAbilityCondition / rollAbilityActivation / applyAbilityEffect)
+    switch (abName) {
+      case "電光石火":
+        if (actionIndex === 1 && !state.triggeredOnce.start) {
+          state.triggeredOnce.start = true;
+          state.activeEffects.push({ name: abName, speedBonus: 0, accelBonus: ab.accelBonus, stabilityBonus: 0, remainingActions: ab.durationActions });
+        }
+        break;
+      case "鉄人":
+        if (isLong) { staminaMult *= ab.staminaCostMultiplier; activeAbilityName = abName; }
+        break;
+      case "影の追撃":
+        if (progress >= 0.65 && currentRank >= 3) {
+          instantSpeed += ab.speedBonus; instantAccel += ab.accelBonus; activeAbilityName = abName;
+        }
+        break;
+      case "鉄壁の走り":
+        preventFall = true;
+        break;
+      case "黄金の末脚":
+        if (progress >= 0.75) {
+          instantSpeed += ab.speedBonus; instantAccel += ab.accelBonus; activeAbilityName = abName;
+        }
+        break;
+      case "暴走機関車":
+        if (this.random(0, 1) < ab.probability) {
+          state.activeEffects.push({ name: abName, speedBonus: ab.speedBonus, accelBonus: 15, stabilityBonus: -25, remainingActions: ab.durationActions });
+          state.stamina = Math.max(0, state.stamina - ab.staminaPenalty);
+        }
+        break;
+      case "奇跡の一撃":
+        if (progress >= 0.4 && !state.triggeredOnce.kiseki && this.random(0, 1) < ab.probability) {
+          state.triggeredOnce.kiseki = true;
+          state.activeEffects.push({ name: abName, speedBonus: ab.speedBonus, accelBonus: ab.accelBonus, stabilityBonus: 15, remainingActions: ab.durationActions });
+        }
+        break;
+      case "悪路の覇者":
+        if (isRainy || courseCondition.courseType.id === "slope" || courseCondition.courseType.id === "survival" || courseCondition.specialEffect.id === "heavy_stamina") {
+          instantSpeed += ab.speedBonus; instantAccel += ab.accelBonus; activeAbilityName = abName;
+        }
+        break;
+      case "ロケットスタート":
+        if (progress <= 0.25) {
+          instantSpeed += ab.earlySpeedBonus; instantAccel += ab.earlyAccelBonus; activeAbilityName = abName;
+        } else if (isLong && progress >= 0.7) {
+          instantSpeed += ab.lateLongPenaltySpeed;
+        }
+        break;
+      case "オールラウンダー":
+        instantSpeed += ab.speedBonus; instantAccel += ab.accelBonus;
+        break;
+      case "まさかの覚醒":
+        if (progress >= 0.5 && !state.triggeredOnce.kakusei && this.random(0, 1) < ab.probability) {
+          state.triggeredOnce.kakusei = true;
+          state.activeEffects.push({ name: abName, speedBonus: ab.speedBonus, accelBonus: ab.accelBonus, stabilityBonus: 20, remainingActions: ab.durationActions });
+        }
+        break;
+      case "絶対王者":
+        if (progress >= 0.65 && currentRank <= 2) {
+          instantSpeed += ab.speedBonus; instantAccel += ab.accelBonus; activeAbilityName = abName;
+        }
+        break;
+      case "独走態勢":
+        if (progress >= 0.15 && progress <= 0.4 && currentRank === 1 && !state.triggeredOnce.dokusou) {
+          state.triggeredOnce.dokusou = true;
+          state.activeEffects.push({ name: abName, speedBonus: ab.speedBonus, accelBonus: 10, stabilityBonus: 0, remainingActions: ab.durationActions });
+        }
+        break;
+      case "深夜の追撃":
+        if (progress >= 0.75) {
+          instantSpeed += ab.speedBonus; instantAccel += ab.accelBonus; activeAbilityName = abName;
+        }
+        break;
+      case "黄金比":
+        mitigateStamina = true;
+        break;
+      case "追い風":
+        if (isSunny) { instantSpeed += ab.sunnySpeedBonus; activeAbilityName = abName; }
+        else if (isRainy) { instantSpeed += ab.rainySpeedPenalty; }
+        break;
+      case "無尽蔵":
+        if (isLong && progress >= 0.6) {
+          staminaMult *= ab.staminaCostMultiplier; mitigateStamina = true; activeAbilityName = abName;
+        }
+        break;
+      case "超速エンジン":
+        if (isShort) {
+          instantSpeed += ab.shortSpeedBonus; instantAccel += ab.shortAccelBonus; activeAbilityName = abName;
+        } else if (isLong && progress >= 0.5) {
+          instantSpeed += ab.longSpeedPenalty;
+        }
+        break;
+      case "不屈の闘志":
+        if (progress >= 0.7 && currentRank === 4 && !state.triggeredOnce.fukutsu) {
+          state.triggeredOnce.fukutsu = true;
+          state.activeEffects.push({ name: abName, speedBonus: ab.speedBonus, accelBonus: ab.accelBonus, stabilityBonus: 0, remainingActions: ab.durationActions });
+        }
+        break;
+      case "雨の貴公子":
+        if (isRainy) {
+          instantSpeed += ab.speedBonus; instantAccel += ab.accelBonus; activeAbilityName = abName;
+        }
+        break;
+      case "七色の走り":
+        instantSpeed += ab.speedBonus;
+        break;
+      case "青空の加速":
+        if (isSunny && actionIndex === 1 && !state.triggeredOnce.aozora) {
+          state.triggeredOnce.aozora = true;
+          state.activeEffects.push({ name: abName, speedBonus: ab.speedBonus, accelBonus: ab.accelBonus, stabilityBonus: 0, remainingActions: ab.durationActions });
+        }
+        break;
+      case "大海の持久力":
+        if (isLong && progress >= 0.65 && !state.triggeredOnce.taikai) {
+          state.triggeredOnce.taikai = true;
+          state.stamina = Math.min(state.maxStamina, state.stamina + ab.lateStaminaRestore);
+          staminaMult *= ab.staminaCostMultiplier;
+          activeAbilityName = abName;
+        }
+        break;
+      case "幸運の鐘":
+        if (this.random(0, 1) < ab.probability) {
+          state.activeEffects.push({ name: abName, speedBonus: ab.speedBonus, accelBonus: ab.accelBonus, stabilityBonus: 10, remainingActions: ab.durationActions });
+        }
+        break;
+      case "芝の達人":
+        instantStability += ab.stabilityBonus; instantSpeed += ab.speedBonus;
+        break;
+      case "予測不能":
+        if (this.random(0, 1) < ab.probability) {
+          const swing = this.random(-4.0, 5.5);
+          state.activeEffects.push({ name: abName, speedBonus: swing, accelBonus: swing * 4, stabilityBonus: -30, remainingActions: ab.durationActions });
+        }
+        break;
+      case "エンジン始動":
+        if (progress < 0.35) {
+          instantSpeed += ab.earlySpeedPenalty;
+        } else {
+          instantSpeed += ab.midSpeedBonus; activeAbilityName = abName;
+        }
+        break;
+      case "一発逆転":
+        if (progress >= 0.7 && (currentRank === 3 || currentRank === 4) && !state.triggeredOnce.ippatsu) {
+          state.triggeredOnce.ippatsu = true;
+          state.activeEffects.push({ name: abName, speedBonus: ab.speedBonus, accelBonus: ab.accelBonus, stabilityBonus: 0, remainingActions: ab.durationActions });
+        }
+        break;
+      case "幸運体質":
+        evadeFallProb = ab.evadeFallProbability;
+        break;
+      case "限界突破":
+        if (progress >= 0.45 && !state.triggeredOnce.genkai) {
+          state.triggeredOnce.genkai = true;
+          state.activeEffects.push({ name: abName, speedBonus: ab.speedBonus, accelBonus: ab.accelBonus, stabilityBonus: 0, remainingActions: ab.durationActions });
+          state.stamina = Math.max(0, state.stamina - ab.afterStaminaDrain);
+        }
+        break;
+    }
+
+    // 継続中のバフ効果の合算（重複可能・仕様3-2）
+    let buffSpeed = 0;
+    let buffAccel = 0;
+    let buffStability = 0;
+    state.activeEffects.forEach(eff => {
+      buffSpeed += eff.speedBonus;
+      buffAccel += eff.accelBonus;
+      buffStability += eff.stabilityBonus;
+      activeAbilityName = eff.name;
+    });
+
+    // 弱体化軽減の適用（鉄壁の走り・黄金比・七色の走り）
+    let totalSpeedBonus = instantSpeed + buffSpeed;
+    if (totalSpeedBonus < 0 && ab.debuffResistance) {
+      totalSpeedBonus *= (1 - ab.debuffResistance);
+    }
+
+    return {
+      speedBonus: totalSpeedBonus,
+      accelBonus: instantAccel + buffAccel,
+      stabilityBonus: instantStability + buffStability,
+      staminaMult,
+      preventFall,
+      evadeFallProb,
+      mitigateStamina,
+      activeAbilityName
+    };
+  },
+
+  /**
+   * 1レース全体の完全シミュレーションを実行し、結果とアニメーション用タイムラインを返す
+   */
+  simulateFullRace(horses, courseCondition, roomSettings) {
+    if (Config.game.RANDOM_SEED !== null) {
+      this.initRng(Config.game.RANDOM_SEED);
+    }
+
+    const totalDistance = courseCondition.distance.meters;
+    const actionDist = Config.race.ACTION_DISTANCE;
+    const totalActions = Math.ceil(totalDistance / actionDist);
+
+    const states = horses.map((h, idx) => this.initializeHorseState(h, idx, courseCondition));
+
+    // 初期スナップショット（0秒時点）
+    states.forEach(s => {
+      s.timeline.push({
+        time: 0,
+        distance: 0,
+        speed: 0,
+        staminaRatio: 1,
+        isFallen: false,
+        isSprinting: false,
+        activeAbility: null
+      });
+    });
+
+    let safetyGuard = 0;
+    const maxLoops = totalActions * 5; // 転倒停止を考慮した十分な上限ループ数
+
+    while (states.some(s => !s.finished) && safetyGuard < maxLoops) {
+      safetyGuard++;
+
+      // 現在の暫定順位を計算（進んだ距離順）
+      const sortedByDist = [...states].sort((a, b) => b.distance - a.distance);
+
+      states.forEach(state => {
+        if (state.finished) return;
+
+        const currentRank = sortedByDist.findIndex(s => s.laneIndex === state.laneIndex) + 1;
+        const currentActionIndex = Math.min(totalActions, Math.floor(state.distance / actionDist) + 1);
+
+        // 1. 特殊能力の判定と効果取得
+        const abResult = this.processSpecialAbility(state, currentActionIndex, totalActions, currentRank, courseCondition);
+
+        // 2. 転倒中チェック（仕様5-8：3秒間停止）
+        if (state.fallRemainingTime > 0) {
+          const stepTime = Math.min(state.fallRemainingTime, 1.0);
+          state.fallRemainingTime -= stepTime;
+          state.elapsedTime += stepTime;
+          state.currentSpeed = 0;
+
+          if (state.fallRemainingTime <= 0) {
+            state.fallRemainingTime = 0;
+            state.isStartingAccel = true; // 復帰後は再加速
+          }
+
+          state.timeline.push({
+            time: state.elapsedTime,
+            distance: state.distance,
+            speed: 0,
+            staminaRatio: state.stamina / state.maxStamina,
+            isFallen: true,
+            isSprinting: false,
+            activeAbility: abResult.activeAbilityName
+          });
+          return;
+        }
+
+        // 3. 新規転倒抽選（スタート加速中やスプリント中は除外、転倒無効能力も考慮）
+        if (!state.isStartingAccel && state.sprintRemainingTime <= 0 && !abResult.preventFall) {
+          const fallProbPercent = this.calculateFallProbability(state.effective.stability + abResult.stabilityBonus);
+          if (this.random(0, 100) < fallProbPercent) {
+            // 幸運体質による回避判定
+            if (abResult.evadeFallProb > 0 && this.random(0, 1) < abResult.evadeFallProb) {
+              // 回避成功！
+            } else {
+              state.fallRemainingTime = Config.race.FALL_STOP_DURATION_SEC;
+              state.currentSpeed = 0;
+              state.timeline.push({
+                time: state.elapsedTime,
+                distance: state.distance,
+                speed: 0,
+                staminaRatio: state.stamina / state.maxStamina,
+                isFallen: true,
+                isSprinting: false,
+                activeAbility: abResult.activeAbilityName
+              });
+              return;
+            }
+          }
+        }
+
+        // 4. スプリント抽選（仕様5-9：スタート加速終了後、最大回数制限内）
+        if (!state.isStartingAccel && state.sprintRemainingTime <= 0 && state.sprintCount < roomSettings.maxSprints) {
+          if (this.random(0, 100) < Config.race.BASE_SPRINT_PROBABILITY_PERCENT) {
+            state.sprintRemainingTime = Config.race.SPRINT_DURATION_SEC;
+            state.sprintCount++;
+          }
+        }
+
+        // 5. 目標通常速度の計算（±5%ランダム変動＋特殊能力補正＋スタミナ切れペナルティ）
+        const baseNormalSpeed = this.calculateNormalSpeed(state.effective.speed);
+        const randomFluct = 1 + this.random(-Config.race.SPEED_RANDOM_FLUCTUATION, Config.race.SPEED_RANDOM_FLUCTUATION);
+        let targetSpeed = Math.max(Config.race.MIN_SPEED_FLOOR, (baseNormalSpeed + abResult.speedBonus) * randomFluct);
+
+        // スタミナ切れ判定（仕様5-7）
+        if (state.stamina <= 0) {
+          const ratio = abResult.mitigateStamina
+            ? Config.race.OUT_OF_STAMINA_MITIGATED_RATIO
+            : Config.race.OUT_OF_STAMINA_SPEED_RATIO;
+          targetSpeed *= ratio;
+        }
+
+        // スプリント中の最高速度上昇（加速力に応じて最大2倍まで上昇）
+        const isSprinting = state.sprintRemainingTime > 0;
+        if (isSprinting) {
+          const accelFactor = Math.min(1, Math.max(0, state.effective.accel / 100));
+          const sprintMult = 1.4 + (Config.race.SPRINT_MAX_SPEED_MULTIPLIER - 1.4) * accelFactor;
+          targetSpeed *= sprintMult;
+        }
+
+        // 6. 加速または巡航速度の更新（仕様5-5）
+        if (state.isStartingAccel || isSprinting) {
+          const accelStep = this.calculateAcceleration(state.effective.accel, abResult.accelBonus) * 4.5;
+          state.currentSpeed = Math.min(targetSpeed, state.currentSpeed + accelStep);
+          if (state.isStartingAccel && state.currentSpeed >= targetSpeed * 0.95) {
+            state.isStartingAccel = false;
+          }
+        } else {
+          state.currentSpeed = targetSpeed;
+        }
+
+        // 7. 移動距離と所要時間の計算（ゴール付近の残り距離調整・仕様5-2 & 6-3）
+        const remainingDist = totalDistance - state.distance;
+        const moveDist = Math.min(actionDist, remainingDist);
+        const actionTime = moveDist / Math.max(0.5, state.currentSpeed);
+
+        state.distance += moveDist;
+        state.elapsedTime += actionTime;
+
+        if (isSprinting) {
+          state.sprintRemainingTime = Math.max(0, state.sprintRemainingTime - actionTime);
+        }
+
+        // 8. スタミナ消費（仕様5-6）
+        const staminaCost = this.calculateStaminaConsumption(courseCondition, abResult.staminaMult);
+        state.stamina = Math.max(0, state.stamina - staminaCost);
+
+        // 9. ゴール判定（仕様6-3）
+        if (state.distance >= totalDistance && !state.finished) {
+          state.finished = true;
+          state.finishTime = state.elapsedTime;
+        }
+
+        state.timeline.push({
+          time: state.elapsedTime,
+          distance: state.distance,
+          speed: state.currentSpeed,
+          staminaRatio: state.stamina / state.maxStamina,
+          isFallen: false,
+          isSprinting,
+          activeAbility: abResult.activeAbilityName
+        });
+      });
+    }
+
+    // 着順確定（仕様6-3：ゴール到達時間が早い順、完全同タイムなら内部距離比較、同着なし）
+    const rankedStates = [...states].sort((a, b) => {
+      const tA = a.finishTime ?? Infinity;
+      const tB = b.finishTime ?? Infinity;
+      if (Math.abs(tA - tB) > 1e-6) return tA - tB;
+      return b.distance - a.distance;
+    });
+
+    rankedStates.forEach((s, idx) => {
+      s.rank = idx + 1;
+    });
+
+    const maxFinishTime = Math.max(...states.map(s => s.finishTime || 30));
+
+    return {
+      states,
+      rankedStates,
+      winnerHorseId: rankedStates[0].horse.id,
+      maxFinishTime
+    };
+  }
+};
+
+
+/* ============================================================================
+ * 6. 予想・オッズ・ポイント計算モジュール (EconomyCore)
+ * 仕様書第7・10章に基づくオッズ・配当・最終順位の計算
+ * ============================================================================ */
+const EconomyCore = {
+  /**
+   * オッズ計算（仕様7-4）
+   * odds = (totalVotes + totalDummyVotes) / (horseVotes + horseDummyVotes)
+   */
+  calculateOdds(horses, predictions, dummyVotesPerHorse) {
+    const validPreds = Object.values(predictions).filter(p => p && p.horseId);
+    const totalVotes = validPreds.length;
+    const totalDummyVotes = horses.length * dummyVotesPerHorse;
+
+    const oddsMap = {};
+    horses.forEach(horse => {
+      const horseVotes = validPreds.filter(p => p.horseId === horse.id).length;
+      const rawOdds = (totalVotes + totalDummyVotes) / Math.max(1, horseVotes + dummyVotesPerHorse);
+      oddsMap[horse.id] = {
+        raw: rawOdds,
+        display: rawOdds.toFixed(1),
+        votes: horseVotes
+      };
+    });
+    return oddsMap;
+  },
+
+  /**
+   * 配当ポイント計算（仕様7-5）
+   * 的中：Math.floor(stake * finalOdds)（内部計算では丸める前のオッズを使用）
+   * 外れ：-stake
+   */
+  calculatePayout(prediction, winnerHorseId, oddsMap) {
+    if (!prediction || !prediction.horseId) {
+      return 0; // 未回答は別途0リセット処理
+    }
+    const stake = prediction.stake;
+    if (prediction.horseId === winnerHorseId) {
+      const rawOdds = oddsMap[winnerHorseId].raw;
+      return Math.floor(stake * rawOdds);
+    } else {
+      return -stake;
+    }
+  },
+
+  /**
+   * 標準競技順位方式による順位付け（仕様10-2：同点同順位 例: 1位, 2位, 2位, 4位）
+   * 失格プレイヤーは最下位扱い（仕様9-3）
+   */
+  calculateStandings(players) {
+    const activePlayers = players.filter(p => !p.isDisqualified);
+    const disqualifiedPlayers = players.filter(p => p.isDisqualified);
+
+    activePlayers.sort((a, b) => b.points - a.points);
+    disqualifiedPlayers.sort((a, b) => b.points - a.points);
+
+    const ranked = [];
+    let currentRank = 1;
+    for (let i = 0; i < activePlayers.length; i++) {
+      if (i > 0 && activePlayers[i].points < activePlayers[i - 1].points) {
+        currentRank = i + 1;
+      }
+      ranked.push({ ...activePlayers[i], rank: currentRank });
+    }
+
+    const lowestRank = players.length;
+    disqualifiedPlayers.forEach(p => {
+      ranked.push({ ...p, rank: lowestRank });
+    });
+
+    return ranked;
+  }
+};
+
+
+/* ============================================================================
+ * 7. CPU処理モジュール (CpuEngine)
+ * 仕様書第8章に基づくCPU11人の予想ロジック・自信度・性格補正
+ * ============================================================================ */
+const CpuEngine = {
+  /**
+   * CPUキャラクターごとの馬評価スコアと自信度（0～100）を算出（仕様8-2 & 8-4）
+   */
+  evaluateHorsesForCpu(cpuChar, horses, courseCondition) {
+    const keyStats = courseCondition.courseType.keyStats;
+    const isAbilityDisabled = courseCondition.specialEffect.id === "disable_ability";
+
+    // 主人公・たけしは特殊能力無効化コースでは翔平と同じ4能力合計基準になる（仕様8-4）
+    let strategy = cpuChar.strategy;
+    if (isAbilityDisabled && (strategy === "hero" || strategy === "takeshi")) {
+      strategy = "shohei";
+    }
+
+    const scored = horses.map(horse => {
+      const sum4 = horse.speed + horse.stamina + horse.accel + horse.stability;
+      const ab = Data.abilities[horse.ability];
+      // 特殊能力評価値（高:100, 中:60, 低:30, なし:0）
+      let abScore = 0;
+      if (ab) {
+        if (ab.takeshiPriority === 1) abScore = 100;
+        else if (ab.takeshiPriority === 2) abScore = 60;
+        else abScore = 30;
+      }
+
+      let score = 0;
+      let maxPossible = 400;
+
+      switch (strategy) {
+        case "hero": // 主人公：4能力合計＋特殊能力評価値（最大500点）
+          score = sum4 + abScore;
+          maxPossible = 500;
+          break;
+        case "takeshi": // たけし：特殊能力の優先順位を重視＋能力少し加味
+          score = abScore * 3 + sum4 * 0.25;
+          maxPossible = 400;
+          break;
+        case "hinata": // ひなた：スタミナ＋安定性（最大200点）
+          score = horse.stamina + horse.stability;
+          maxPossible = 200;
+          break;
+        case "ayane": // あやね：完全ランダム
+          score = Math.random() * 100;
+          maxPossible = 100;
+          break;
+        case "tsubasa": // つばさ：4能力合計＋コース重要能力は2倍（最大500〜600点）
+          let keyBonus = 0;
+          keyStats.forEach(k => { keyBonus += horse[k]; });
+          score = sum4 + keyBonus;
+          maxPossible = 400 + keyStats.length * 100;
+          break;
+        case "ria": // 莉愛：コース重要能力の合計
+          score = keyStats.reduce((acc, k) => acc + horse[k], 0);
+          maxPossible = keyStats.length * 100;
+          break;
+        case "sara": // 沙良：安定性（最大100点）
+          score = horse.stability;
+          maxPossible = 100;
+          break;
+        case "shohei": // 翔平：4能力合計（最大400点）
+          score = sum4;
+          maxPossible = 400;
+          break;
+        case "juri": // 樹里：スピード＋加速力（最大200点）
+          score = horse.speed + horse.accel;
+          maxPossible = 200;
+          break;
+        case "ippei": // 一平：4能力合計（順位選択は後段で特別処理）
+          score = sum4;
+          maxPossible = 400;
+          break;
+        case "takuma": // 拓真：加速力（最大100点）
+          score = horse.accel;
+          maxPossible = 100;
+          break;
+        default:
+          score = sum4;
+          maxPossible = 400;
+      }
+
+      return { horse, score, maxPossible, sum4 };
+    });
+
+    // スコア降順ソート
+    scored.sort((a, b) => b.score - a.score);
+
+    let chosenItem = scored[0];
+    let confidence = Math.min(100, Math.max(0, Math.round((scored[0].score / scored[0].maxPossible) * 100)));
+
+    if (strategy === "ayane") {
+      // あやねは予想馬も自信度も完全ランダム
+      chosenItem = scored[Math.floor(Math.random() * scored.length)];
+      confidence = Math.floor(Math.random() * 101);
+    } else if (strategy === "ippei") {
+      // 一平の特別ルール（仕様8-2：4能力合計が2番目に高い馬を選ぶ。同点ルール準拠）
+      const topScore = scored[0].score;
+      const topTies = scored.filter(s => s.score === topScore);
+      if (topTies.length === 1) {
+        chosenItem = scored[1];
+      } else if (topTies.length === 2) {
+        chosenItem = scored[2];
+      } else if (topTies.length === 3) {
+        chosenItem = scored[3];
+      } else {
+        chosenItem = scored[Math.floor(Math.random() * scored.length)];
+      }
+      // 自信度は最高点の馬のスコアを400点満点で評価
+      confidence = Math.min(100, Math.max(0, Math.round((topScore / 400) * 100)));
+    } else {
+      // 最高評価が複数ある場合は同点の馬からランダム選択（仕様8-3）
+      const topScore = scored[0].score;
+      const topTies = scored.filter(s => s.score === topScore);
+      chosenItem = topTies[Math.floor(Math.random() * topTies.length)];
+
+      // 90%：自分の判断基準、10%：それ以外の3頭からランダム（仕様8-3）
+      if (Math.random() < 0.10) {
+        const others = scored.filter(s => s.horse.id !== chosenItem.horse.id);
+        chosenItem = others[Math.floor(Math.random() * others.length)];
+      }
+    }
+
+    return {
+      horseId: chosenItem.horse.id,
+      confidence
+    };
+  },
+
+  /**
+   * CPUの賭けポイントを算出（仕様8-5）
+   */
+  calculateCpuStake(cpuPlayer, confidence, raceNumber, roomSettings) {
+    // 固定方式の場合は性格補正を適用せず設定された固定額を使用
+    if (roomSettings.betMode === "fixed") {
+      return roomSettings.fixedStake;
+    }
+
+    const minS = roomSettings.minStake;
+    const maxS = roomSettings.maxStake;
+    const step = Config.game.STAKE_STEP;
+
+    // あやねは100ポイント単位で範囲内ランダム
+    if (cpuPlayer.cpuChar.strategy === "ayane") {
+      const stepsCount = Math.floor((maxS - minS) / step);
+      return minS + Math.floor(Math.random() * (stepsCount + 1)) * step;
+    }
+
+    // 基本賭けポイントの計算
+    let baseStake = 100;
+    if (confidence >= 75) {
+      baseStake = 100 + (confidence - 75) * ((maxS - 100) / 75);
+    }
+
+    // 性格補正の決定（4・5レース目に累計ポイントがマイナスのCPUは大胆派+200を使う）
+    let mod = 0;
+    if (raceNumber >= 4 && cpuPlayer.points < 0) {
+      mod = 200;
+    } else {
+      const rawMod = Data.personalityModifiers[cpuPlayer.cpuChar.personality];
+      if (rawMod === "RANDOM") {
+        const choices = [-100, 0, 100, 200];
+        mod = choices[Math.floor(Math.random() * choices.length)];
+      } else {
+        mod = rawMod;
+      }
+    }
+
+    let finalStake = baseStake + mod;
+    // 100ポイント単位に丸め、minStake～maxStakeの範囲内に収める
+    finalStake = Math.round(finalStake / step) * step;
+    finalStake = Math.max(minS, Math.min(maxS, finalStake));
+    return finalStake;
+  }
+};
+
+
+/* ============================================================================
+ * 8. オンライン・ルーム管理モジュール (OnlineEngine)
+ * 仕様書第9章に基づくWebSocketによるルーム作成・参加・状態同期・切断/再接続・権限移譲・失格管理
+ * ============================================================================ */
+const OnlineEngine = {
+  ws: null,
+  wsUrl: Config.network.WS_URL,
+  wsConnected: false,
+  reconnectTimer: null,
+  pingTimer: null,
+  pendingQueue: [],
+  room: null,
+  localPlayerId: null,
+  disconnectTimers: {},
+  closeRoomTimer: null,
+
+  init() {
+    this._connectWebSocket();
+  },
+
+  _connectWebSocket() {
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    try {
+      this.ws = new WebSocket(this.wsUrl);
+    } catch (e) {
+      console.warn("WebSocket初期化エラー:", e);
+      this._scheduleReconnect();
+      return;
+    }
+
+    this.ws.onopen = () => {
+      this.wsConnected = true;
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      this._startPing();
+
+      // 待機中の送信キューをフラッシュ
+      while (this.pendingQueue.length > 0) {
+        const msg = this.pendingQueue.shift();
+        this.ws.send(JSON.stringify(msg));
+      }
+
+      // 既にルームに入室中（切断後の再接続など）の場合は再接続通知
+      if (this.room && this.localPlayerId) {
+        this._send("RECONNECT", {
+          roomCode: this.room.code,
+          playerId: this.localPlayerId
+        });
+      }
+    };
+
+    this.ws.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(event.data);
+        this._handleServerMessage(msg);
+      } catch (e) {
+        console.warn("WebSocketメッセージ解析エラー:", e);
+      }
+    };
+
+    this.ws.onclose = () => {
+      const wasConnected = this.wsConnected;
+      this.wsConnected = false;
+      this._stopPing();
+      if (wasConnected && this.room && this.localPlayerId) {
+        this.handleDisconnect(this.localPlayerId);
+      }
+      this._scheduleReconnect();
+    };
+
+    this.ws.onerror = (err) => {
+      console.warn("WebSocket通信エラー:", err);
+    };
+  },
+
+  _scheduleReconnect() {
+    if (this.reconnectTimer) return;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this._connectWebSocket();
+    }, Config.network.RECONNECT_INTERVAL_MS);
+  },
+
+  _startPing() {
+    this._stopPing();
+    this.pingTimer = setInterval(() => {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(JSON.stringify({ type: "PING", timestamp: Date.now() }));
+      }
+    }, Config.network.PING_INTERVAL_MS);
+  },
+
+  _stopPing() {
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+  },
+
+  _send(type, payload) {
+    const packet = {
+      type,
+      payload,
+      roomCode: this.room ? this.room.code : (payload && payload.code ? payload.code : null),
+      senderId: this.localPlayerId
+    };
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(packet));
+    } else {
+      this.pendingQueue.push(packet);
+      this._connectWebSocket();
+    }
+  },
+
+  _broadcast(type, payload) {
+    this._send(type, payload);
+  },
+
+  syncRoomState(extraEvent = null) {
+    if (!this.room) return;
+    this._send("ROOM_SYNC", {
+      room: this.room,
+      event: extraEvent
+    });
+  },
+
+  _handleServerMessage(msg) {
+    if (!msg) return;
+    if (msg.senderId && msg.senderId === this.localPlayerId && msg.type !== "ROOM_SYNC_FORCE") return;
+
+    const payload = msg.payload || {};
+
+    switch (msg.type) {
+      case "PONG":
+        break;
+
+      case "ROOM_CREATED":
+        if (payload.room && payload.room.hostId === this.localPlayerId) {
+          this.room = payload.room;
+          UIManager.render();
+        }
+        break;
+
+      case "JOIN_REQUEST":
+        // ホストが参加リクエストを受信した場合の処理
+        if (this.room && this.room.hostId === this.localPlayerId && this.room.code === payload.code) {
+          if (this.room.status !== "waiting") {
+            this._send("JOIN_REJECTED", {
+              targetId: payload.player.id,
+              reason: "すでに試合が開始されているため途中参加できません。"
+            });
+            return;
+          }
+          if (this.room.players.length >= this.room.settings.maxPlayers) {
+            this._send("JOIN_REJECTED", {
+              targetId: payload.player.id,
+              reason: "ルームが満員です。"
+            });
+            return;
+          }
+          if (!this.room.players.some(p => p.id === payload.player.id)) {
+            this.room.players.push(payload.player);
+            UIManager.showToast(`🎉 ${payload.player.name} がルームに参加しました！`, "success");
+            this.syncRoomState("PLAYER_JOINED");
+            UIManager.render();
+          }
+        }
+        break;
+
+      case "JOIN_REJECTED":
+        if (payload.targetId === this.localPlayerId) {
+          UIManager.showModal("参加エラー", payload.reason || "ルームに参加できませんでした。");
+          this.room = null;
+          UIManager.navigate("title");
+        }
+        break;
+
+      case "PLAYER_ACTION":
+        // ゲストからの操作（予想確定・アバター変更・退出など）をホストが集約して同期
+        if (this.room && this.room.hostId === this.localPlayerId && this.room.code === msg.roomCode) {
+          if (payload.action === "SUBMIT_PREDICTION") {
+            const race = this.room.races[this.room.currentRaceIndex];
+            if (race && !race.predictions[payload.playerId]) {
+              race.predictions[payload.playerId] = payload.prediction;
+              this.syncRoomState("PREDICTION_UPDATED");
+              if (UIManager._areAllActiveHumansPredicted()) {
+                UIManager.finalizePredictionAndStartRace();
+              } else {
+                UIManager.render();
+              }
+            }
+          } else if (payload.action === "UPDATE_AVATAR") {
+            const target = this.room.players.find(p => p.id === payload.playerId);
+            if (target) {
+              target.avatarId = payload.avatarId;
+              this.syncRoomState("AVATAR_UPDATED");
+              UIManager.render();
+            }
+          } else if (payload.action === "LEAVE_ROOM") {
+            if (this.room.status === "waiting") {
+              this.room.players = this.room.players.filter(p => p.id !== payload.playerId);
+              this.syncRoomState("PLAYER_LEFT");
+              UIManager.render();
+            } else {
+              this.handleDisconnect(payload.playerId);
+            }
+          }
+        }
+        break;
+
+      case "PLAYER_DISCONNECTED":
+        if (this.room && payload.playerId && payload.playerId !== this.localPlayerId) {
+          this.handleDisconnect(payload.playerId);
+        }
+        break;
+
+      case "RECONNECT":
+        if (this.room && payload.playerId && payload.playerId !== this.localPlayerId) {
+          this.handleReconnect(payload.playerId);
+        }
+        break;
+
+      case "ROOM_SYNC":
+      case "ROOM_SYNC_FORCE": {
+        const incomingRoom = payload.room || payload;
+        if (!incomingRoom || !this.room || this.room.code !== incomingRoom.code) return;
+
+        const prevStatus = this.room.status;
+        const prevRaceIdx = this.room.currentRaceIndex;
+        const prevSim = this.room.races[prevRaceIdx]?.simResult;
+
+        this.room = incomingRoom;
+
+        // サーバー同期状態に合わせてゲスト側の画面を自動遷移
+        if (this.room.status === "waiting") {
+          if (UIManager.currentScreen !== "lobby" && UIManager.currentScreen !== "avatar" && UIManager.currentScreen !== "roomSettings") {
+            UIManager.navigate("lobby");
+          } else {
+            UIManager.render();
+          }
+        } else if (this.room.status === "playing") {
+          const currRace = this.room.races[this.room.currentRaceIndex];
+          // 新しいレースの予想フェーズへ移行した場合
+          if (prevStatus === "waiting" || prevRaceIdx !== this.room.currentRaceIndex || (!currRace.simResult && UIManager.currentScreen !== "prediction")) {
+            UIManager.selectedHorseId = null;
+            UIManager.selectedStake = this.room.settings.betMode === "fixed"
+              ? this.room.settings.fixedStake
+              : this.room.settings.minStake;
+            UIManager.predictionRemainingSec = this.room.settings.predictionTimeSec;
+            UIManager.navigate("prediction");
+            if (UIManager.predictionTimerInterval) clearInterval(UIManager.predictionTimerInterval);
+            UIManager.predictionTimerInterval = setInterval(() => {
+              UIManager.predictionRemainingSec--;
+              const timerEl = document.getElementById("predictionTimerDisplay");
+              if (timerEl) {
+                timerEl.textContent = UIManager._formatSeconds(UIManager.predictionRemainingSec);
+              }
+              if (UIManager.predictionRemainingSec <= 0) {
+                clearInterval(UIManager.predictionTimerInterval);
+                UIManager.predictionTimerInterval = null;
+              }
+            }, 1000);
+          } else if (currRace && currRace.simResult && !prevSim) {
+            // 予想が締め切られレースシミュレーション結果が届いた場合
+            UIManager.navigate("race");
+          } else {
+            UIManager.render();
+          }
+        } else if (this.room.status === "finished") {
+          if (UIManager.currentScreen !== "raceResult" && UIManager.currentScreen !== "finalResult") {
+            UIManager.navigate("finalResult");
+          } else {
+            UIManager.render();
+          }
+        }
+        break;
+      }
+    }
+  },
+
+  /**
+   * 6桁のルーム番号を生成（仕様9-1）
+   */
+  generateRoomCode() {
+    return String(Math.floor(100000 + Math.random() * 900000));
+  },
+
+  /**
+   * ルーム作成（仕様9-1）
+   */
+  createRoom(playerProfile, settings) {
+    this.clearAllTimers();
+    this.localPlayerId = "player_" + Date.now() + "_" + Math.floor(Math.random() * 1000);
+    const code = this.generateRoomCode();
+
+    this.room = {
+      code,
+      hostId: this.localPlayerId,
+      status: "waiting", // waiting | playing | finished
+      settings: { ...settings },
+      players: [
+        {
+          id: this.localPlayerId,
+          name: playerProfile.name,
+          avatarId: playerProfile.avatarId,
+          isCpu: false,
+          isConnected: true,
+          isDisqualified: false,
+          points: 0,
+          history: [] // レースごとの予想・結果履歴
+        }
+      ],
+      currentRaceIndex: 0,
+      races: [],
+      createdAt: Date.now()
+    };
+
+    Storage.saveRoomSettings(settings);
+    this._send("CREATE_ROOM", { room: this.room });
+    return this.room;
+  },
+
+  /**
+   * ルーム参加（仕様9-1：友人とのルーム番号参加、自動マッチングなし、途中参加不可）
+   */
+  joinRoom(code, playerProfile) {
+    if (!/^\d{6}$/.test(code)) {
+      UIManager.showModal("入力エラー", "6桁の数字のルーム番号を入力してください。");
+      return false;
+    }
+
+    this.localPlayerId = "player_" + Date.now() + "_" + Math.floor(Math.random() * 1000);
+    const newPlayer = {
+      id: this.localPlayerId,
+      name: playerProfile.name,
+      avatarId: playerProfile.avatarId,
+      isCpu: false,
+      isConnected: true,
+      isDisqualified: false,
+      points: 0,
+      history: []
+    };
+
+    // WebSocket経由でルームへ参加リクエスト送信（初期待機状態を作成）
+    this.room = {
+      code,
+      hostId: "remote_host",
+      status: "waiting",
+      settings: Storage.loadRoomSettings(),
+      players: [newPlayer],
+      currentRaceIndex: 0,
+      races: [],
+      isRemoteSearch: true
+    };
+    this._send("JOIN_REQUEST", { code, player: newPlayer });
+    return true;
+  },
+
+  /**
+   * 試合開始時のCPU自動補充（仕様1-1 & 8-1：重複なしでランダム選出）
+   */
+  fillWithCpuPlayers() {
+    if (!this.room) return;
+    const needed = this.room.settings.maxPlayers - this.room.players.length;
+    if (needed <= 0) return;
+
+    // 11人のCPUキャラクターをシャッフルして重複なしで選出
+    const shuffledChars = [...Data.characters].sort(() => Math.random() - 0.5);
+    for (let i = 0; i < needed; i++) {
+      const char = shuffledChars[i % shuffledChars.length];
+      this.room.players.push({
+        id: `cpu_${char.id}_${i}`,
+        name: char.name,
+        avatarId: char.avatarId,
+        isCpu: true,
+        cpuChar: char,
+        isConnected: true,
+        isDisqualified: false,
+        points: 0,
+        history: []
+      });
+    }
+  },
+
+  /**
+   * プレイヤー切断処理（仕様9-3 & 9-4）
+   * 1分以内に再接続できなければ失格。ルーム作成者切断時は管理権限を移譲。
+   */
+  handleDisconnect(playerId) {
+    if (!this.room) return;
+    const player = this.room.players.find(p => p.id === playerId);
+    if (!player || player.isCpu || player.isDisqualified || !player.isConnected) return;
+
+    player.isConnected = false;
+    player.disconnectedAt = Date.now();
+    UIManager.showToast(`⚠️ ${player.name} の通信が切断されました（${Config.game.DISCONNECT_TIMEOUT_SEC}秒以内に再接続可能）`, "warning");
+
+    // ルーム作成者が切断した場合、別の接続中人間プレイヤーへ管理権限を移す（仕様9-4）
+    if (this.room.hostId === playerId) {
+      this.transferRoomOwnership(playerId);
+    }
+
+    // 1分後に再接続していなければ失格にするタイマー
+    if (this.disconnectTimers[playerId]) clearTimeout(this.disconnectTimers[playerId]);
+    this.disconnectTimers[playerId] = setTimeout(() => {
+      this.disqualifyPlayer(playerId);
+    }, Config.game.DISCONNECT_TIMEOUT_SEC * 1000);
+
+    this.syncRoomState("PLAYER_DISCONNECTED");
+    UIManager.render();
+  },
+
+  /**
+   * 通信再接続処理（仕様9-3）
+   */
+  handleReconnect(playerId) {
+    if (!this.room) return;
+    const player = this.room.players.find(p => p.id === playerId);
+    if (!player || player.isDisqualified) return;
+
+    player.isConnected = true;
+    delete player.disconnectedAt;
+    if (this.disconnectTimers[playerId]) {
+      clearTimeout(this.disconnectTimers[playerId]);
+      delete this.disconnectTimers[playerId];
+    }
+
+    UIManager.showToast(`✅ ${player.name} が再接続しました！`, "success");
+    this.syncRoomState("PLAYER_RECONNECTED");
+    UIManager.render();
+  },
+
+  /**
+   * ルーム管理権限の移譲（仕様9-4）
+   */
+  transferRoomOwnership(oldHostId) {
+    if (!this.room) return;
+    const nextHost = this.room.players.find(p => !p.isCpu && p.isConnected && !p.isDisqualified && p.id !== oldHostId);
+    if (nextHost) {
+      this.room.hostId = nextHost.id;
+      UIManager.showToast(`👑 ルーム管理権限が ${nextHost.name} に移動しました`, "info");
+    }
+  },
+
+  /**
+   * 失格処理（仕様9-3：以降のレース不参加、累計ポイント保持、最終順位最下位扱い）
+   */
+  disqualifyPlayer(playerId) {
+    if (!this.room) return;
+    const player = this.room.players.find(p => p.id === playerId);
+    if (!player || player.isConnected || player.isDisqualified) return;
+
+    player.isDisqualified = true;
+    UIManager.showToast(`🚫 ${player.name} はタイムアウトにより失格となりました`, "danger");
+    this.syncRoomState("PLAYER_DISQUALIFIED");
+    UIManager.render();
+  },
+
+  /**
+   * 最終結果表示後5分でルーム自動解散タイマー開始（仕様10-4）
+   */
+  startRoomCloseTimer(onCloseCallback) {
+    if (this.closeRoomTimer) clearTimeout(this.closeRoomTimer);
+    this.closeRoomTimer = setTimeout(() => {
+      this.leaveRoom();
+      if (onCloseCallback) onCloseCallback();
+    }, Config.game.ROOM_CLOSE_TIMEOUT_SEC * 1000);
+  },
+
+  clearAllTimers() {
+    Object.values(this.disconnectTimers).forEach(t => clearTimeout(t));
+    this.disconnectTimers = {};
+    if (this.closeRoomTimer) {
+      clearTimeout(this.closeRoomTimer);
+      this.closeRoomTimer = null;
+    }
+  },
+
+  leaveRoom() {
+    if (this.room && this.localPlayerId) {
+      this._send("PLAYER_ACTION", {
+        action: "LEAVE_ROOM",
+        playerId: this.localPlayerId
+      });
+    }
+    this.clearAllTimers();
+    this.room = null;
+  }
+};
+
+
+/* ============================================================================
+ * 9. レース描画・アニメーションモジュール (RaceRenderer)
+ * 2D横視点・直線コース・横スクロール・特殊能力＆スプリントエフェクト・カメラ追従
+ * ============================================================================ */
+const RaceRenderer = {
+  canvas: null,
+  ctx: null,
+  animFrameId: null,
+  simResult: null,
+  courseCondition: null,
+  startTimeMs: 0,
+  targetDurationSec: 30,
+  onRaceFinishedCallback: null,
+  isFinishedNotified: false,
+  countdownState: null, // 3, 2, 1, "GO!" or null
+
+  startRaceAnimation(canvas, simResult, courseCondition, onFinished) {
+    this.stop();
+    this.canvas = canvas;
+    this.ctx = canvas.getContext("2d");
+    this.simResult = simResult;
+    this.courseCondition = courseCondition;
+    this.onRaceFinishedCallback = onFinished;
+    this.isFinishedNotified = false;
+    this.targetDurationSec = Config.race.TARGET_ANIMATION_DURATION[courseCondition.distance.meters] || 30;
+
+    this._resizeCanvas();
+    window.addEventListener("resize", this._resizeHandler);
+
+    // 仕様6-1：馬の紹介演出は行わず、スタートゲートに並べてカウントダウン3→2→1→ゲートオープン
+    this._runCountdown(() => {
+      this.startTimeMs = performance.now();
+      this._loop();
+    });
+  },
+
+  _resizeHandler: () => {
+    if (RaceRenderer.canvas) RaceRenderer._resizeCanvas();
+  },
+
+  _resizeCanvas() {
+    if (!this.canvas) return;
+    const rect = this.canvas.parentElement.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    this.canvas.width = rect.width * dpr;
+    this.canvas.height = rect.height * dpr;
+    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  },
+
+  _runCountdown(onComplete) {
+    const steps = ["3", "2", "1", "START!"];
+    let idx = 0;
+
+    const tick = () => {
+      if (!this.canvas) return;
+      this.countdownState = steps[idx];
+      this._drawFrame(0); // スタートゲート待機状態の描画
+      idx++;
+      if (idx < steps.length) {
+        setTimeout(tick, Config.ui.COUNTDOWN_STEP_MS);
+      } else {
+        setTimeout(() => {
+          this.countdownState = null;
+          onComplete();
+        }, 450);
+      }
+    };
+    tick();
+  },
+
+  _loop() {
+    if (!this.canvas) return;
+    const now = performance.now();
+    const elapsedRealSec = (now - this.startTimeMs) / 1000;
+
+    // 内部シミュレーション時間へスケーリング（表示時間の調整によってレース結果が変わらない分離設計・仕様5-11）
+    const timeScale = this.simResult.maxFinishTime / this.targetDurationSec;
+    const simTime = elapsedRealSec * timeScale;
+
+    this._drawFrame(simTime);
+
+    if (simTime >= this.simResult.maxFinishTime + 0.6) {
+      if (!this.isFinishedNotified) {
+        this.isFinishedNotified = true;
+        setTimeout(() => {
+          if (this.onRaceFinishedCallback) this.onRaceFinishedCallback();
+        }, 500);
+      }
+      return;
+    }
+
+    this.animFrameId = requestAnimationFrame(() => this._loop());
+  },
+
+  /**
+   * タイムラインから指定シミュレーション時刻の補間状態を取得
+   */
+  _getInterpolatedState(horseState, simTime) {
+    const tl = horseState.timeline;
+    if (simTime <= 0) return tl[0];
+    if (simTime >= tl[tl.length - 1].time) return tl[tl.length - 1];
+
+    for (let i = 0; i < tl.length - 1; i++) {
+      const a = tl[i];
+      const b = tl[i + 1];
+      if (simTime >= a.time && simTime <= b.time) {
+        const ratio = (b.time - a.time) > 0 ? (simTime - a.time) / (b.time - a.time) : 0;
+        return {
+          distance: a.distance + (b.distance - a.distance) * ratio,
+          speed: a.speed + (b.speed - a.speed) * ratio,
+          staminaRatio: a.staminaRatio + (b.staminaRatio - a.staminaRatio) * ratio,
+          isFallen: a.isFallen,
+          isSprinting: a.isSprinting,
+          activeAbility: a.activeAbility
+        };
+      }
+    }
+    return tl[tl.length - 1];
+  },
+
+  /**
+   * 2D横スクロールレース画面の描画（仕様6-2）
+   */
+  _drawFrame(simTime) {
+    if (!this.ctx || !this.canvas) return;
+    const rect = this.canvas.parentElement.getBoundingClientRect();
+    const W = rect.width;
+    const H = rect.height;
+    const ctx = this.ctx;
+
+    const totalMeters = this.courseCondition.distance.meters;
+    const weather = this.courseCondition.weather;
+
+    // 各馬の現在状態を取得
+    const currentFrames = this.simResult.states.map(s => ({
+      state: s,
+      frame: this._getInterpolatedState(s, simTime)
+    }));
+
+    // カメラ位置計算（先頭グループを追従し、大きく差が開いたら後方馬の画面外を許容・仕様6-2）
+    const leadDist = Math.max(...currentFrames.map(cf => cf.frame.distance));
+    const pixelsPerMeter = Math.max(14, W / 55); // 1mあたりの描画ピクセル
+    const leadScreenX = W * 0.72; // 先頭馬を画面右寄り72%付近に映す
+    const cameraDist = Math.max(0, leadDist - (leadScreenX - 90) / pixelsPerMeter);
+
+    ctx.clearRect(0, 0, W, H);
+
+    // 1. 空の背景グラデーション（天候連動）
+    const skyGrad = ctx.createLinearGradient(0, 0, 0, H * 0.42);
+    skyGrad.addColorStop(0, weather.bgTop);
+    skyGrad.addColorStop(1, weather.bgBottom);
+    ctx.fillStyle = skyGrad;
+    ctx.fillRect(0, 0, W, H * 0.42);
+
+    // 雲と遠景の丘（パララックススクロール）
+    this._drawParallaxScenery(ctx, W, H, cameraDist * pixelsPerMeter);
+
+    // 2. 観客席・白柵フェンス
+    const trackTop = H * 0.40;
+    const trackHeight = H * 0.52;
+    ctx.fillStyle = "#E2E8F0";
+    ctx.fillRect(0, trackTop - 22, W, 22);
+
+    // 白柵の支柱スクロール
+    ctx.fillStyle = "#FFFFFF";
+    const postSpacing = 60;
+    const offsetPost = -(cameraDist * pixelsPerMeter) % postSpacing;
+    for (let x = offsetPost; x < W; x += postSpacing) {
+      ctx.fillRect(x, trackTop - 20, 6, 20);
+    }
+    ctx.fillRect(0, trackTop - 16, W, 4);
+
+    // 3. 芝コース背景（仕様17-4：レース画面は芝やコースに合った色を使用）
+    const turfGrad = ctx.createLinearGradient(0, trackTop, 0, trackTop + trackHeight);
+    turfGrad.addColorStop(0, "#43A047");
+    turfGrad.addColorStop(0.5, "#4CAF50");
+    turfGrad.addColorStop(1, "#388E3C");
+    ctx.fillStyle = turfGrad;
+    ctx.fillRect(0, trackTop, W, trackHeight);
+
+    // 芝のストライプ模様（横スクロール感の強調）
+    const stripeWidth = 80;
+    const stripeOffset = -(cameraDist * pixelsPerMeter) % (stripeWidth * 2);
+    ctx.fillStyle = "rgba(255, 255, 255, 0.06)";
+    for (let x = stripeOffset - stripeWidth * 2; x < W; x += stripeWidth * 2) {
+      ctx.fillRect(x, trackTop, stripeWidth, trackHeight);
+    }
+
+    // レーン区切り線
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.25)";
+    ctx.lineWidth = 1.5;
+    for (let i = 1; i < 4; i++) {
+      const ly = trackTop + (trackHeight / 4) * i;
+      ctx.beginPath();
+      ctx.moveTo(0, ly);
+      ctx.lineTo(W, ly);
+      ctx.stroke();
+    }
+
+    // 手前のダート/ラチ下端
+    ctx.fillStyle = "#8D6E63";
+    ctx.fillRect(0, trackTop + trackHeight, W, H - (trackTop + trackHeight));
+
+    // 4. 距離ハロン棒（100mごと）＆スタートゲート＆ゴールライン
+    const startX = 90 - cameraDist * pixelsPerMeter;
+    const goalX = 90 + (totalMeters - cameraDist) * pixelsPerMeter;
+
+    // 100mマーカー
+    for (let m = 100; m < totalMeters; m += 100) {
+      const mx = 90 + (m - cameraDist) * pixelsPerMeter;
+      if (mx > -40 && mx < W + 40) {
+        ctx.fillStyle = "rgba(255,255,255,0.75)";
+        ctx.fillRect(mx - 1, trackTop, 2, trackHeight);
+        ctx.fillStyle = "#1E293B";
+        ctx.font = "bold 10px Inter, sans-serif";
+        ctx.fillText(`${totalMeters - m}m`, mx + 4, trackTop + 14);
+      }
+    }
+
+    // スタートゲート描画（仕様6-1）
+    if (startX > -80 && startX < W + 80) {
+      ctx.fillStyle = "#1E88E5";
+      ctx.fillRect(startX - 38, trackTop - 10, 38, trackHeight + 12);
+      ctx.strokeStyle = "#FFD54F";
+      ctx.lineWidth = 3;
+      ctx.strokeRect(startX - 38, trackTop - 10, 38, trackHeight + 12);
+      // ゲート扉（カウントダウン中のみ閉鎖）
+      if (this.countdownState && this.countdownState !== "START!") {
+        ctx.fillStyle = "#FFD54F";
+        ctx.fillRect(startX - 4, trackTop - 8, 6, trackHeight + 8);
+      }
+    }
+
+    // ゴールライン＆ゴール板
+    if (goalX > -80 && goalX < W + 120) {
+      // チェッカーフラッグ風ゴール線
+      const sq = 10;
+      for (let gy = trackTop; gy < trackTop + trackHeight; gy += sq) {
+        ctx.fillStyle = Math.floor(gy / sq) % 2 === 0 ? "#FFFFFF" : "#EF4444";
+        ctx.fillRect(goalX - 5, gy, 5, sq);
+        ctx.fillStyle = Math.floor(gy / sq) % 2 === 0 ? "#EF4444" : "#FFFFFF";
+        ctx.fillRect(goalX, gy, 5, sq);
+      }
+      // ゴール板
+      ctx.fillStyle = "#D32F2F";
+      ctx.beginPath();
+      ctx.roundRect(goalX - 24, trackTop - 38, 48, 22, 6);
+      ctx.fill();
+      ctx.fillStyle = "#FFFFFF";
+      ctx.font = "900 11px Inter, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("GOAL", goalX, trackTop - 23);
+      ctx.textAlign = "left";
+    }
+
+    // 5. 4頭の馬を描画（上下に少しずつずらして配置・走行中は馬名のみ表示・仕様6-2）
+    currentFrames.forEach((cf, idx) => {
+      const horseX = 90 + (cf.frame.distance - cameraDist) * pixelsPerMeter;
+      const laneH = trackHeight / 4;
+      const horseY = trackTop + laneH * idx + laneH * 0.56;
+
+      // 大きく差が開いて画面外に出た場合はスキップ
+      if (horseX < -100 || horseX > W + 100) return;
+
+      this._drawHorseSprite(ctx, horseX, horseY, cf.state.horse, cf.frame, simTime, idx);
+    });
+
+    // 6. 雨天エフェクト
+    if (weather.id === "rainy") {
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.35)";
+      ctx.lineWidth = 1.2;
+      for (let i = 0; i < 45; i++) {
+        const rx = ((i * 97 + simTime * 420) % (W + 40)) - 20;
+        const ry = ((i * 61 + simTime * 650) % H);
+        ctx.beginPath();
+        ctx.moveTo(rx, ry);
+        ctx.lineTo(rx - 6, ry + 14);
+        ctx.stroke();
+      }
+    }
+
+    // 7. カウントダウンオーバーレイ（仕様6-1）
+    if (this.countdownState) {
+      ctx.fillStyle = "rgba(15, 23, 42, 0.35)";
+      ctx.fillRect(0, 0, W, H);
+      ctx.save();
+      ctx.fillStyle = "#FFD54F";
+      ctx.strokeStyle = "#1E293B";
+      ctx.lineWidth = 8;
+      ctx.font = "900 72px 'M PLUS Rounded 1c', sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.strokeText(this.countdownState, W / 2, H / 2);
+      ctx.fillText(this.countdownState, W / 2, H / 2);
+      ctx.restore();
+    }
+  },
+
+  _drawParallaxScenery(ctx, W, H, scrollPx) {
+    // 遠景のなだらかな丘
+    ctx.fillStyle = "#81C784";
+    const hillW = 320;
+    const hillOffset = -(scrollPx * 0.25) % hillW;
+    for (let x = hillOffset - hillW; x < W + hillW; x += hillW) {
+      ctx.beginPath();
+      ctx.arc(x + hillW / 2, H * 0.42, hillW * 0.55, Math.PI, 0);
+      ctx.fill();
+    }
+
+    // 白い雲
+    ctx.fillStyle = "rgba(255, 255, 255, 0.75)";
+    const cloudSpacing = 260;
+    const cloudOffset = -(scrollPx * 0.12) % cloudSpacing;
+    for (let x = cloudOffset - cloudSpacing; x < W + cloudSpacing; x += cloudSpacing) {
+      ctx.beginPath();
+      ctx.arc(x + 40, H * 0.14, 18, 0, Math.PI * 2);
+      ctx.arc(x + 62, H * 0.12, 24, 0, Math.PI * 2);
+      ctx.arc(x + 86, H * 0.15, 16, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  },
+
+  /**
+   * 競走馬＋ジョッキーのダイナミック描画＆特殊能力・スプリント演出分離（仕様3-2 & 5-9）
+   */
+  _drawHorseSprite(ctx, x, y, horse, frame, simTime, laneIdx) {
+    ctx.save();
+    ctx.translate(x, y);
+
+    // ギャロップの上下バウンド運動
+    const stride = frame.speed > 0.5 && !frame.isFallen ? Math.sin(simTime * 18 + laneIdx) : 0;
+    const bounceY = frame.isFallen ? 8 : stride * 3.5;
+
+    // 影
+    ctx.fillStyle = "rgba(0, 0, 0, 0.22)";
+    ctx.beginPath();
+    ctx.ellipse(0, 14, 22, 6, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 【演出A】スプリント中の発光演出（黄色〜オレンジの高速オーラ・仕様5-9）
+    if (frame.isSprinting && !frame.isFallen) {
+      const auraGrad = ctx.createRadialGradient(0, bounceY, 4, 0, bounceY, 38);
+      auraGrad.addColorStop(0, "rgba(255, 235, 59, 0.85)");
+      auraGrad.addColorStop(0.6, "rgba(255, 152, 0, 0.45)");
+      auraGrad.addColorStop(1, "rgba(255, 152, 0, 0)");
+      ctx.fillStyle = auraGrad;
+      ctx.beginPath();
+      ctx.arc(0, bounceY, 38, 0, Math.PI * 2);
+      ctx.fill();
+
+      // スピード線
+      ctx.strokeStyle = "#FFF59D";
+      ctx.lineWidth = 2;
+      for (let i = -1; i <= 1; i++) {
+        ctx.beginPath();
+        ctx.moveTo(-24, bounceY + i * 7);
+        ctx.lineTo(-42 - (simTime * 60) % 15, bounceY + i * 7);
+        ctx.stroke();
+      }
+    }
+
+    // 【演出B】特殊能力発動中の演出（シアン〜パープルの魔法リング＋スキル名バッジ・仕様3-2）
+    if (frame.activeAbility && !frame.isFallen) {
+      ctx.strokeStyle = "#00E5FF";
+      ctx.lineWidth = 2.5;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      ctx.arc(0, bounceY, 30 + Math.sin(simTime * 10) * 3, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // 能力名ポップアップ表示
+      ctx.fillStyle = "rgba(15, 23, 42, 0.85)";
+      ctx.beginPath();
+      ctx.roundRect(-45, bounceY - 46, 90, 16, 8);
+      ctx.fill();
+      ctx.fillStyle = "#4DD0E1";
+      ctx.font = "bold 9px 'M PLUS Rounded 1c', sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(`⚡${frame.activeAbility}`, 0, bounceY - 35);
+    }
+
+    // 転倒時の回転表現
+    if (frame.isFallen) {
+      ctx.rotate(-0.45);
+    }
+
+    // 馬体（胴体・首・頭・脚・尻尾）
+    const bodyColor = horse.color || "#795548";
+    const legSwing = frame.speed > 0.5 && !frame.isFallen ? Math.sin(simTime * 22 + laneIdx) * 8 : 0;
+
+    // 脚
+    ctx.strokeStyle = bodyColor;
+    ctx.lineWidth = 3.5;
+    ctx.lineCap = "round";
+    // 後脚
+    ctx.beginPath();
+    ctx.moveTo(-12, bounceY + 4);
+    ctx.lineTo(-16 - legSwing, bounceY + 14);
+    ctx.stroke();
+    // 前脚
+    ctx.beginPath();
+    ctx.moveTo(12, bounceY + 4);
+    ctx.lineTo(16 + legSwing, bounceY + 14);
+    ctx.stroke();
+
+    // 尻尾
+    ctx.strokeStyle = "#1E293B";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(-18, bounceY - 2);
+    ctx.quadraticCurveTo(-28, bounceY - 6 + stride * 3, -26, bounceY + 5);
+    ctx.stroke();
+
+    // 胴体
+    ctx.fillStyle = bodyColor;
+    ctx.beginPath();
+    ctx.ellipse(0, bounceY, 19, 10, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 首と頭部
+    ctx.beginPath();
+    ctx.moveTo(12, bounceY - 4);
+    ctx.lineTo(22, bounceY - 16);
+    ctx.lineTo(29, bounceY - 11);
+    ctx.lineTo(18, bounceY + 2);
+    ctx.closePath();
+    ctx.fill();
+
+    // ゼッケン（枠番カラー）
+    const laneColors = ["#FFFFFF", "#1E293B", "#EF4444", "#3B82F6"];
+    const laneTextColors = ["#0F172A", "#FFFFFF", "#FFFFFF", "#FFFFFF"];
+    ctx.fillStyle = laneColors[laneIdx % 4];
+    ctx.fillRect(-6, bounceY - 6, 12, 10);
+    ctx.fillStyle = laneTextColors[laneIdx % 4];
+    ctx.font = "bold 8px Inter, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(String(laneIdx + 1), 0, bounceY + 2);
+
+    // ジョッキー（騎手）
+    ctx.fillStyle = "#FFD54F";
+    ctx.beginPath();
+    ctx.arc(2, bounceY - 14, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = laneColors[laneIdx % 4];
+    ctx.beginPath();
+    ctx.arc(2, bounceY - 15.5, 4.5, Math.PI, 0);
+    ctx.fill();
+
+    // 転倒マーク
+    if (frame.isFallen) {
+      ctx.fillStyle = "#EF4444";
+      ctx.font = "900 12px 'M PLUS Rounded 1c', sans-serif";
+      ctx.fillText("💫転倒中!", 0, bounceY - 24);
+    }
+
+    ctx.restore();
+
+    // 仕様6-2：「走行中は馬名のみ表示。能力値や順位ラベルは表示しない。」
+    ctx.save();
+    ctx.font = "bold 11px 'M PLUS Rounded 1c', sans-serif";
+    const textW = ctx.measureText(horse.name).width + 12;
+    ctx.fillStyle = "rgba(255, 255, 255, 0.92)";
+    ctx.beginPath();
+    ctx.roundRect(x - textW / 2, y - 34, textW, 16, 8);
+    ctx.fill();
+    ctx.fillStyle = "#1E293B";
+    ctx.textAlign = "center";
+    ctx.fillText(horse.name, x, y - 22);
+    ctx.restore();
+  },
+
+  stop() {
+    if (this.animFrameId) {
+      cancelAnimationFrame(this.animFrameId);
+      this.animFrameId = null;
+    }
+    window.removeEventListener("resize", this._resizeHandler);
+    this.canvas = null;
+    this.ctx = null;
+  }
+};
+
+
+/* ============================================================================
+ * 10. UI・状態管理モジュール (UIManager)
+ * 全10画面の描画と入力ハンドリング、ゲームフロー制御
+ * ============================================================================ */
+const UIManager = {
+  // 現在の画面状態
+  // title | avatar | createRoom | joinRoom | lobby | roomSettings | prediction | race | raceResult | midRanking | finalResult
+  currentScreen: "title",
+  playerProfile: Storage.loadPlayerProfile(),
+  roomSettings: Storage.loadRoomSettings(),
+  tempAvatarId: Storage.loadPlayerProfile().avatarId,
+  joinCodeInput: "",
+
+  // 予想画面用の一時入力状態
+  selectedHorseId: null,
+  selectedStake: 100,
+  predictionTimerInterval: null,
+  predictionRemainingSec: 60,
+
+  // レース結果演出用状態
+  podiumRevealStep: 0,
+  podiumInterval: null,
+
+  init() {
+    this.applyThemeToBody();
+    OnlineEngine.init();
+    this.render();
+  },
+
+  applyThemeToBody() {
+    const t = Config.ui.THEME;
+    document.body.style.backgroundColor = t.background;
+    document.body.style.color = t.text;
+  },
+
+  navigate(screenName) {
+    if (this.currentScreen === "race" && screenName !== "race") {
+      RaceRenderer.stop();
+    }
+    if (this.predictionTimerInterval) {
+      clearInterval(this.predictionTimerInterval);
+      this.predictionTimerInterval = null;
+    }
+    if (this.podiumInterval) {
+      clearInterval(this.podiumInterval);
+      this.podiumInterval = null;
+    }
+    this.currentScreen = screenName;
+    this.render();
+  },
+
+  showModal(title, message, buttons = [{ text: "OK", primary: true }]) {
+    const overlay = document.getElementById("modalOverlay");
+    const box = document.getElementById("modalBox");
+    const titleEl = document.getElementById("modalTitle");
+    const msgEl = document.getElementById("modalMessage");
+    const btnContainer = document.getElementById("modalButtons");
+
+    const t = Config.ui.THEME;
+    box.style.borderColor = t.primary;
+    titleEl.style.color = t.primary;
+    titleEl.textContent = title;
+    msgEl.textContent = message;
+
+    btnContainer.innerHTML = "";
+    buttons.forEach(btn => {
+      const b = document.createElement("button");
+      b.className = "btn-pop px-5 py-2.5 rounded-xl font-bold text-sm shadow";
+      b.style.backgroundColor = btn.primary ? t.primary : "#E2E8F0";
+      b.style.color = btn.primary ? "#FFFFFF" : t.text;
+      b.textContent = btn.text;
+      b.onclick = () => {
+        overlay.classList.add("hidden");
+        overlay.classList.remove("flex");
+        if (btn.onClick) btn.onClick();
+      };
+      btnContainer.appendChild(b);
+    });
+
+    overlay.classList.remove("hidden");
+    overlay.classList.add("flex");
+  },
+
+  showToast(message, type = "info") {
+    const container = document.getElementById("toastContainer");
+    const t = Config.ui.THEME;
+    const bgMap = {
+      info: t.primary,
+      success: t.success,
+      warning: t.warning,
+      danger: t.danger
+    };
+    const toast = document.createElement("div");
+    toast.className = "px-4 py-3 rounded-2xl text-white font-bold text-sm shadow-lg animate-slide-up max-w-xs";
+    toast.style.backgroundColor = bgMap[type] || t.primary;
+    toast.textContent = message;
+    container.appendChild(toast);
+
+    setTimeout(() => {
+      toast.style.opacity = "0";
+      toast.style.transition = "opacity 0.3s ease";
+      setTimeout(() => toast.remove(), 300);
+    }, 3500);
+  },
+
+  /**
+   * 試合開始＆各レースのセットアップ（仕様1-1 & 4）
+   */
+  startMatch() {
+    const room = OnlineEngine.room;
+    if (!room) return;
+
+    OnlineEngine.fillWithCpuPlayers();
+    room.status = "playing";
+    room.currentRaceIndex = 0;
+    room.races = [];
+
+    // 全5レース分の出走馬・天候・コース条件を事前生成（同じ馬が複数回出走してもよい）
+    for (let r = 0; r < Config.game.TOTAL_RACES; r++) {
+      const shuffledHorses = [...Data.horses].sort(() => Math.random() - 0.5);
+      const raceHorses = shuffledHorses.slice(0, Config.game.HORSES_PER_RACE);
+      const distance = Data.distances[Math.floor(Math.random() * Data.distances.length)];
+      const weather = Data.weathers[Math.floor(Math.random() * Data.weathers.length)];
+      const courseType = Data.courseTypes[Math.floor(Math.random() * Data.courseTypes.length)];
+      const specialEffect = Data.specialCourseEffects[Math.floor(Math.random() * Data.specialCourseEffects.length)];
+
+      room.races.push({
+        raceNumber: r + 1,
+        horses: raceHorses,
+        courseCondition: { distance, weather, courseType, specialEffect },
+        predictions: {}, // playerId -> { horseId, stake, timestamp }
+        simResult: null,
+        finalOdds: null
+      });
+    }
+
+    this.prepareRacePrediction(0);
+  },
+
+  /**
+   * 第Nレースの予想フェーズを開始（仕様7-1 & 8）
+   */
+  prepareRacePrediction(raceIdx) {
+    const room = OnlineEngine.room;
+    room.currentRaceIndex = raceIdx;
+    const race = room.races[raceIdx];
+
+    // プレイヤー初期選択状態リセット
+    this.selectedHorseId = null;
+    this.selectedStake = room.settings.betMode === "fixed"
+      ? room.settings.fixedStake
+      : room.settings.minStake;
+
+    // CPUの予想を自動生成（仕様7-2：CPUは必ず時間内に予想する）
+    room.players.forEach(player => {
+      if (player.isCpu && !player.isDisqualified) {
+        const evalRes = CpuEngine.evaluateHorsesForCpu(player.cpuChar, race.horses, race.courseCondition);
+        const stake = CpuEngine.calculateCpuStake(player, evalRes.confidence, race.raceNumber, room.settings);
+        race.predictions[player.id] = {
+          horseId: evalRes.horseId,
+          stake,
+          submittedAt: Date.now()
+        };
+      }
+    });
+
+    this.predictionRemainingSec = room.settings.predictionTimeSec;
+    OnlineEngine.syncRoomState("PREDICTION_STARTED");
+    this.navigate("prediction");
+
+    // すでに全員完了している場合（人間プレイヤーが全員切断中等）は即スタート
+    if (this._areAllActiveHumansPredicted()) {
+      setTimeout(() => this.finalizePredictionAndStartRace(), 600);
+      return;
+    }
+
+    this.predictionTimerInterval = setInterval(() => {
+      this.predictionRemainingSec--;
+      const timerEl = document.getElementById("predictionTimerDisplay");
+      if (timerEl) {
+        timerEl.textContent = this._formatSeconds(this.predictionRemainingSec);
+      }
+
+      if (this.predictionRemainingSec <= 0) {
+        clearInterval(this.predictionTimerInterval);
+        this.predictionTimerInterval = null;
+        this._handlePredictionTimeout();
+      }
+    }, 1000);
+  },
+
+  _areAllActiveHumansPredicted() {
+    const room = OnlineEngine.room;
+    const race = room.races[room.currentRaceIndex];
+    const activeHumans = room.players.filter(p => !p.isCpu && !p.isDisqualified);
+    return activeHumans.every(p => Boolean(race.predictions[p.id]));
+  },
+
+  /**
+   * 人間プレイヤーの予想確定処理（仕様7-1）
+   */
+  submitHumanPrediction() {
+    if (!this.selectedHorseId) {
+      this.showModal("予想未選択", "1着になると予想する馬を1頭選択してください！");
+      return;
+    }
+    const room = OnlineEngine.room;
+    const race = room.races[room.currentRaceIndex];
+    const stake = room.settings.betMode === "fixed" ? room.settings.fixedStake : this.selectedStake;
+    const predObj = {
+      horseId: this.selectedHorseId,
+      stake,
+      submittedAt: Date.now()
+    };
+
+    race.predictions[OnlineEngine.localPlayerId] = predObj;
+
+    if (room.hostId === OnlineEngine.localPlayerId) {
+      OnlineEngine.syncRoomState("PREDICTION_UPDATED");
+      if (this._areAllActiveHumansPredicted()) {
+        this.finalizePredictionAndStartRace();
+      } else {
+        this.render();
+      }
+    } else {
+      OnlineEngine._send("PLAYER_ACTION", {
+        action: "SUBMIT_PREDICTION",
+        playerId: OnlineEngine.localPlayerId,
+        prediction: predObj
+      });
+      this.render();
+    }
+  },
+
+  /**
+   * 予想時間切れ処理（仕様7-2：未回答の人間プレイヤーの累計ポイントを0にする）
+   */
+  _handlePredictionTimeout() {
+    const room = OnlineEngine.room;
+    const race = room.races[room.currentRaceIndex];
+
+    room.players.forEach(player => {
+      if (!player.isCpu && !player.isDisqualified && !race.predictions[player.id]) {
+        player.points = 0; // 仕様7-2：累計ポイントを0にする
+        race.predictions[player.id] = {
+          horseId: null,
+          stake: 0,
+          timedOut: true
+        };
+        this.showToast(`⏰ ${player.name} は時間切れのため累計ポイントが0になりました`, "warning");
+      }
+    });
+
+    this.finalizePredictionAndStartRace();
+  },
+
+  /**
+   * 予想締め切り→レースシミュレーション実行→レース画面へ遷移
+   */
+  finalizePredictionAndStartRace() {
+    if (this.predictionTimerInterval) {
+      clearInterval(this.predictionTimerInterval);
+      this.predictionTimerInterval = null;
+    }
+
+    const room = OnlineEngine.room;
+    const race = room.races[room.currentRaceIndex];
+
+    // 内部レースシミュレーションを実行
+    race.simResult = RaceCore.simulateFullRace(race.horses, race.courseCondition, room.settings);
+
+    // 最終オッズ確定（仕様7-4）
+    race.finalOdds = EconomyCore.calculateOdds(race.horses, race.predictions, room.settings.dummyVotesPerHorse);
+
+    // 各プレイヤーのポイント計算（仕様7-5）
+    room.players.forEach(player => {
+      if (player.isDisqualified) return;
+      const pred = race.predictions[player.id];
+      if (!pred || pred.timedOut || !pred.horseId) {
+        player.history.push({
+          raceNumber: race.raceNumber,
+          horseId: null,
+          stake: 0,
+          earned: 0,
+          hit: false,
+          timedOut: true
+        });
+        return;
+      }
+
+      const earned = EconomyCore.calculatePayout(pred, race.simResult.winnerHorseId, race.finalOdds);
+      player.points += earned;
+      player.history.push({
+        raceNumber: race.raceNumber,
+        horseId: pred.horseId,
+        stake: pred.stake,
+        earned,
+        hit: pred.horseId === race.simResult.winnerHorseId,
+        timedOut: false
+      });
+    });
+
+    OnlineEngine.syncRoomState("RACE_STARTED");
+    this.navigate("race");
+  },
+
+  /**
+   * レース終了後：1着→2着→3着→4着の順次発表開始（仕様6-4）
+   */
+  startRaceResultPresentation() {
+    this.podiumRevealStep = 1;
+    this.navigate("raceResult");
+
+    this.podiumInterval = setInterval(() => {
+      if (this.podiumRevealStep < 5) {
+        this.podiumRevealStep++;
+        this.render();
+      } else {
+        clearInterval(this.podiumInterval);
+        this.podiumInterval = null;
+      }
+    }, Config.ui.PODIUM_REVEAL_INTERVAL_MS);
+  },
+
+  _formatSeconds(sec) {
+    const s = Math.max(0, sec);
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${m}:${String(r).padStart(2, "0")}`;
+  },
+
+  /* --------------------------------------------------------------------------
+   * メイン描画ルーター（各画面の描画関数を独立して呼び出す）
+   * -------------------------------------------------------------------------- */
+  render() {
+    const app = document.getElementById("app");
+    if (!app) return;
+
+    switch (this.currentScreen) {
+      case "title":
+        app.innerHTML = this.renderTitleScreen();
+        break;
+      case "avatar":
+        app.innerHTML = this.renderAvatarScreen();
+        break;
+      case "createRoom":
+        app.innerHTML = this.renderCreateRoomScreen();
+        break;
+      case "joinRoom":
+        app.innerHTML = this.renderJoinRoomScreen();
+        break;
+      case "lobby":
+        app.innerHTML = this.renderLobbyScreen();
+        break;
+      case "roomSettings":
+        app.innerHTML = this.renderRoomSettingsScreen();
+        break;
+      case "prediction":
+        app.innerHTML = this.renderPredictionScreen();
+        break;
+      case "race":
+        app.innerHTML = this.renderRaceScreen();
+        this._mountRaceCanvas();
+        break;
+      case "raceResult":
+        app.innerHTML = this.renderResultScreen();
+        break;
+      case "midRanking":
+        app.innerHTML = this.renderMidRankingScreen();
+        break;
+      case "finalResult":
+        app.innerHTML = this.renderFinalRankingScreen();
+        break;
+      default:
+        app.innerHTML = this.renderTitleScreen();
+    }
+  },
+
+  /**
+   * 共通ヘッダー生成（明るい青を基調としたデザイン・仕様17）
+   */
+  _renderHeader(subtitle = "", showDisconnectTest = false) {
+    const t = Config.ui.THEME;
+    const room = OnlineEngine.room;
+    const me = room ? room.players.find(p => p.id === OnlineEngine.localPlayerId) : null;
+
+    return `
+      <header class="w-full rounded-3xl px-4 sm:px-6 py-3 sm:py-4 mb-4 shadow-md flex flex-wrap items-center justify-between gap-3 text-white"
+              style="background: linear-gradient(135deg, ${t.primary}, #1E88E5);">
+        <div class="flex items-center gap-3">
+          <div class="bg-white/20 backdrop-blur-sm p-2 rounded-2xl text-2xl">🏇</div>
+          <div>
+            <div class="flex items-center gap-2">
+              <h1 class="text-lg sm:text-2xl font-black tracking-wide">${Config.text.GAME_TITLE}</h1>
+              ${room ? `<span class="bg-yellow-400 text-slate-900 text-xs font-black px-2.5 py-0.5 rounded-full">ROOM: ${room.code}</span>` : ""}
+            </div>
+            ${subtitle ? `<p class="text-xs sm:text-sm text-blue-100 font-bold">${subtitle}</p>` : ""}
+          </div>
+        </div>
+
+        <div class="flex items-center gap-2 sm:gap-3">
+          ${me && room.status === "playing" && showDisconnectTest ? `
+            <button onclick="UIManager.toggleSimulatedDisconnect()"
+                    class="btn-pop px-3 py-1.5 rounded-xl text-xs font-bold shadow border border-white/40 ${me.isConnected ? 'bg-white/20 text-white' : 'bg-red-500 text-white'}">
+              ${me.isConnected ? "📡 切断テスト" : "🔄 再接続する"}
+            </button>
+          ` : ""}
+
+          <div class="flex items-center gap-2 bg-white/15 px-3 py-1.5 rounded-2xl">
+            ${AvatarEngine.renderAvatarHtml(this.playerProfile.avatarId, 34, me?.isDisqualified)}
+            <div class="text-left leading-tight">
+              <div class="text-xs font-extrabold">${this._escapeHtml(this.playerProfile.name)}</div>
+              ${me ? `<div class="text-[11px] font-black text-yellow-300">${me.points.toLocaleString()} pt</div>` : ""}
+            </div>
+          </div>
+        </div>
+      </header>
+    `;
+  },
+
+  toggleSimulatedDisconnect() {
+    const me = OnlineEngine.room?.players.find(p => p.id === OnlineEngine.localPlayerId);
+    if (!me) return;
+    if (me.isConnected) {
+      OnlineEngine.handleDisconnect(me.id);
+    } else {
+      OnlineEngine.handleReconnect(me.id);
+    }
+  },
+
+  /* --------------------------------------------------------------------------
+   * 画面1：タイトル画面 (renderTitleScreen)
+   * -------------------------------------------------------------------------- */
+  renderTitleScreen() {
+    const t = Config.ui.THEME;
+    return `
+      <div class="flex-grow flex flex-col items-center justify-center py-4 px-2 animate-slide-up">
+        <div class="w-full max-w-2xl rounded-3xl p-6 sm:p-10 shadow-xl text-center border-4 relative overflow-hidden"
+             style="background-color: ${t.card}; border-color: ${t.secondary};">
+          
+          <!-- 上部装飾バッジ -->
+          <div class="inline-flex items-center gap-2 px-4 py-1.5 rounded-full text-xs sm:text-sm font-black mb-4 shadow-sm"
+               style="background-color: ${t.background}; color: ${t.primary};">
+            <span>🏆 全5レース制</span>
+            <span>・</span>
+            <span>8〜12人対戦</span>
+            <span>・</span>
+            <span>登録馬30頭</span>
+          </div>
+
+          <!-- メインタイトル -->
+          <div class="my-2">
+            <div class="text-5xl sm:text-6xl mb-2">🏇💨</div>
+            <h1 class="text-4xl sm:text-6xl font-black tracking-tight mb-3" style="color: ${t.primary};">
+              ${Config.text.GAME_TITLE}
+            </h1>
+            <p class="text-sm sm:text-base font-bold mb-6" style="color: ${t.subText};">
+              ${Config.text.GAME_SUBTITLE}
+            </p>
+          </div>
+
+          <!-- 現在のプレイヤープロフィール＆アバター変更カード -->
+          <div class="rounded-2xl p-4 mb-6 flex flex-col sm:flex-row items-center justify-between gap-4 border-2"
+               style="background-color: ${t.background}; border-color: ${t.secondary};">
+            <div class="flex items-center gap-3 w-full sm:w-auto">
+              ${AvatarEngine.renderAvatarHtml(this.playerProfile.avatarId, 56)}
+              <div class="text-left flex-grow">
+                <label class="block text-xs font-bold mb-1" style="color: ${t.subText};">プレイヤー名（1〜12文字）</label>
+                <input type="text"
+                       maxlength="12"
+                       value="${this._escapeHtml(this.playerProfile.name)}"
+                       onchange="UIManager.updatePlayerName(this.value)"
+                       class="w-full sm:w-48 px-3 py-1.5 rounded-xl font-extrabold text-sm border-2 focus:outline-none"
+                       style="border-color: ${t.primary}; color: ${t.text};" />
+              </div>
+            </div>
+            <button onclick="UIManager.openAvatarSelector()"
+                    class="btn-pop w-full sm:w-auto px-4 py-2.5 rounded-xl font-extrabold text-sm shadow flex items-center justify-center gap-1.5"
+                    style="background-color: ${t.accent}; color: ${t.text};">
+              <span>🎨</span>
+              <span>アバター変更 (全40種)</span>
+            </button>
+          </div>
+
+          <!-- メインアクションボタン -->
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-6">
+            <button onclick="UIManager.navigate('createRoom')"
+                    class="btn-pop py-4 px-6 rounded-2xl font-black text-lg text-white shadow-lg flex flex-col items-center justify-center gap-1"
+                    style="background: linear-gradient(135deg, ${t.primary}, #1E88E5);">
+              <span class="text-2xl">🏟️</span>
+              <span>ルームを作成する</span>
+              <span class="text-xs font-bold text-blue-100">1人＋CPU7人〜即プレイ可能</span>
+            </button>
+
+            <button onclick="UIManager.navigate('joinRoom')"
+                    class="btn-pop py-4 px-6 rounded-2xl font-black text-lg shadow-lg flex flex-col items-center justify-center gap-1 border-2"
+                    style="background-color: ${t.card}; border-color: ${t.primary}; color: ${t.primary};">
+              <span class="text-2xl">🔑</span>
+              <span>ルームに参加する</span>
+              <span class="text-xs font-bold" style="color: ${t.subText};">6桁のルーム番号を入力</span>
+            </button>
+          </div>
+
+          <!-- 注意書き（仕様1-2） -->
+          <p class="text-xs font-bold" style="color: ${t.subText};">
+            ${Config.text.DISCLAIMER_POINTS}
+          </p>
+        </div>
+      </div>
+    `;
+  },
+
+  updatePlayerName(val) {
+    const trimmed = (val || "").trim().slice(0, 12) || "プレイヤー1";
+    this.playerProfile.name = trimmed;
+    Storage.savePlayerProfile(this.playerProfile);
+  },
+
+  openAvatarSelector() {
+    this.tempAvatarId = this.playerProfile.avatarId;
+    this.navigate("avatar");
+  },
+
+  /* --------------------------------------------------------------------------
+   * 画面：アバター選択画面（仕様16-3：約40種類一覧・拡大プレビュー・確定ボタン）
+   * -------------------------------------------------------------------------- */
+  renderAvatarScreen() {
+    const t = Config.ui.THEME;
+    const selectedAvatar = AvatarEngine.getAvatarById(this.tempAvatarId);
+
+    return `
+      ${this._renderHeader("プレイヤーアバター選択（全40種類）")}
+      <div class="rounded-3xl p-4 sm:p-6 shadow-lg animate-slide-up" style="background-color: ${t.card};">
+        <div class="flex flex-col md:flex-row gap-6">
+          
+          <!-- 左側：選択中アバターの拡大表示プレビュー -->
+          <div class="w-full md:w-1/3 rounded-2xl p-5 flex flex-col items-center justify-center text-center border-2"
+               style="background-color: ${t.background}; border-color: ${t.secondary};">
+            <span class="text-xs font-black px-3 py-1 rounded-full mb-3 text-white" style="background-color: ${t.primary};">
+              選択中のアバター
+            </span>
+            <div class="p-1.5 rounded-full shadow-lg mb-3" style="background-color: ${Config.ui.AVATAR_SELECTED_BORDER_COLOR};">
+              ${AvatarEngine.renderAvatarHtml(selectedAvatar.id, 132)}
+            </div>
+            <h3 class="text-lg font-black mb-1">${selectedAvatar.name}</h3>
+            <p class="text-xs font-bold mb-5" style="color: ${t.subText};">
+              ※アバターは識別用アイコンであり、馬の能力や予想結果には影響しません。
+            </p>
+            <div class="flex gap-3 w-full">
+              <button onclick="UIManager.cancelAvatarSelection()"
+                      class="btn-pop flex-1 py-3 rounded-xl font-extrabold text-sm bg-slate-200 text-slate-700">
+                戻る
+              </button>
+              <button onclick="UIManager.confirmAvatarSelection()"
+                      class="btn-pop flex-1 py-3 rounded-xl font-black text-sm text-white shadow-md"
+                      style="background-color: ${t.success};">
+                ✓ 決定する
+              </button>
+            </div>
+          </div>
+
+          <!-- 右側：40種類のアバター一覧グリッド -->
+          <div class="w-full md:w-2/3">
+            <h3 class="text-base font-black mb-3 flex items-center gap-2">
+              <span>🎨 一覧からアイコンをタップして選択</span>
+            </h3>
+            <div class="grid grid-cols-5 sm:grid-cols-8 gap-2.5 max-h-[420px] overflow-y-auto p-2 rounded-2xl border"
+                 style="background-color: ${t.background}; border-color: ${t.secondary};">
+              ${AvatarEngine.AVATAR_LIST.map(av => {
+                const isSelected = av.id === this.tempAvatarId;
+                return `
+                  <button onclick="UIManager.selectTempAvatar('${av.id}')"
+                          class="btn-pop p-1 rounded-2xl flex flex-col items-center justify-center transition-all ${isSelected ? 'scale-105 shadow-md' : 'opacity-85 hover:opacity-100'}"
+                          style="background-color: ${isSelected ? Config.ui.AVATAR_SELECTED_BORDER_COLOR : '#FFFFFF'};">
+                    ${AvatarEngine.renderAvatarHtml(av.id, 46)}
+                    <span class="text-[10px] font-extrabold mt-1 text-slate-700">${av.id.replace("avatar_", "#")}</span>
+                  </button>
+                `;
+              }).join("")}
+            </div>
+          </div>
+
+        </div>
+      </div>
+    `;
+  },
+
+  selectTempAvatar(avatarId) {
+    this.tempAvatarId = avatarId;
+    this.render();
+  },
+
+  confirmAvatarSelection() {
+    this.playerProfile.avatarId = this.tempAvatarId;
+    Storage.savePlayerProfile(this.playerProfile);
+
+    // すでに待機室にいる場合はルーム内の自分のアバターも即時更新（仕様16-3）
+    if (OnlineEngine.room && OnlineEngine.room.status === "waiting") {
+      const me = OnlineEngine.room.players.find(p => p.id === OnlineEngine.localPlayerId);
+      if (me) me.avatarId = this.tempAvatarId;
+      if (OnlineEngine.room.hostId === OnlineEngine.localPlayerId) {
+        OnlineEngine.syncRoomState("AVATAR_UPDATED");
+      } else {
+        OnlineEngine._send("PLAYER_ACTION", {
+          action: "UPDATE_AVATAR",
+          playerId: OnlineEngine.localPlayerId,
+          avatarId: this.tempAvatarId
+        });
+      }
+      this.navigate("lobby");
+    } else {
+      this.navigate("title");
+    }
+    this.showToast("アバターを変更しました！", "success");
+  },
+
+  cancelAvatarSelection() {
+    if (OnlineEngine.room && OnlineEngine.room.status === "waiting") {
+      this.navigate("lobby");
+    } else {
+      this.navigate("title");
+    }
+  },
+
+  /* --------------------------------------------------------------------------
+   * 画面2 & 5：ルーム作成・ルール設定画面 (renderCreateRoomScreen / renderRoomSettingsScreen)
+   * -------------------------------------------------------------------------- */
+  renderCreateRoomScreen() {
+    return this._renderSettingsForm("ルーム作成・ルール設定", "create");
+  },
+
+  renderRoomSettingsScreen() {
+    return this._renderSettingsForm("ルーム設定の変更", "edit");
+  },
+
+  _renderSettingsForm(title, mode) {
+    const t = Config.ui.THEME;
+    const s = this.roomSettings;
+
+    return `
+      ${this._renderHeader(title)}
+      <div class="rounded-3xl p-5 sm:p-8 shadow-lg animate-slide-up max-w-4xl mx-auto w-full" style="background-color: ${t.card};">
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-5 mb-6">
+          
+          <!-- 参加人数 -->
+          <div class="p-4 rounded-2xl border" style="background-color: ${t.background}; border-color: ${t.secondary};">
+            <label class="block text-sm font-black mb-1">👥 参加人数（人間＋CPU合計）</label>
+            <p class="text-xs mb-2" style="color: ${t.subText};">不足分はCPUが自動補充されます（8〜12人）</p>
+            <select onchange="UIManager.updateSetting('maxPlayers', Number(this.value))"
+                    class="w-full p-2.5 rounded-xl font-bold border bg-white">
+              ${[8, 9, 10, 11, 12].map(n => `<option value="${n}" ${s.maxPlayers === n ? "selected" : ""}>${n}人</option>`).join("")}
+            </select>
+          </div>
+
+          <!-- 予想時間 -->
+          <div class="p-4 rounded-2xl border" style="background-color: ${t.background}; border-color: ${t.secondary};">
+            <label class="block text-sm font-black mb-1">⏱️ 1レースの予想時間</label>
+            <p class="text-xs mb-2" style="color: ${t.subText};">全員完了で即スタート（1〜3分）</p>
+            <select onchange="UIManager.updateSetting('predictionTimeSec', Number(this.value))"
+                    class="w-full p-2.5 rounded-xl font-bold border bg-white">
+              <option value="60" ${s.predictionTimeSec === 60 ? "selected" : ""}>1分（60秒）</option>
+              <option value="120" ${s.predictionTimeSec === 120 ? "selected" : ""}>2分（120秒）</option>
+              <option value="180" ${s.predictionTimeSec === 180 ? "selected" : ""}>3分（180秒）</option>
+            </select>
+          </div>
+
+          <!-- 賭けポイント方式 -->
+          <div class="p-4 rounded-2xl border" style="background-color: ${t.background}; border-color: ${t.secondary};">
+            <label class="block text-sm font-black mb-1">🪙 賭けポイント方式</label>
+            <div class="flex gap-2 mt-2">
+              <button onclick="UIManager.updateSetting('betMode', 'free')"
+                      class="flex-1 py-2 rounded-xl font-bold text-sm border-2 ${s.betMode === 'free' ? 'bg-blue-500 text-white border-blue-600' : 'bg-white text-slate-700'}">
+                自由設定方式
+              </button>
+              <button onclick="UIManager.updateSetting('betMode', 'fixed')"
+                      class="flex-1 py-2 rounded-xl font-bold text-sm border-2 ${s.betMode === 'fixed' ? 'bg-blue-500 text-white border-blue-600' : 'bg-white text-slate-700'}">
+                固定方式
+              </button>
+            </div>
+            ${s.betMode === "fixed" ? `
+              <div class="mt-3">
+                <span class="text-xs font-bold">毎レースの固定賭けポイント：</span>
+                <select onchange="UIManager.updateSetting('fixedStake', Number(this.value))" class="w-full mt-1 p-2 rounded-xl font-bold border bg-white">
+                  ${[100,200,300,400,500,600,700,800,900,1000].map(v => `<option value="${v}" ${s.fixedStake === v ? "selected" : ""}>${v} pt</option>`).join("")}
+                </select>
+              </div>
+            ` : `
+              <div class="grid grid-cols-2 gap-2 mt-3">
+                <div>
+                  <span class="text-xs font-bold">最低ポイント：</span>
+                  <select onchange="UIManager.updateSetting('minStake', Number(this.value))" class="w-full mt-1 p-2 rounded-xl font-bold border bg-white">
+                    ${[100,200,300,400,500,600,700,800,900,1000].map(v => `<option value="${v}" ${s.minStake === v ? "selected" : ""}>${v} pt</option>`).join("")}
+                  </select>
+                </div>
+                <div>
+                  <span class="text-xs font-bold">最高ポイント：</span>
+                  <select onchange="UIManager.updateSetting('maxStake', Number(this.value))" class="w-full mt-1 p-2 rounded-xl font-bold border bg-white">
+                    ${[100,200,300,400,500,600,700,800,900,1000].map(v => `<option value="${v}" ${s.maxStake === v ? "selected" : ""}>${v} pt</option>`).join("")}
+                  </select>
+                </div>
+              </div>
+            `}
+          </div>
+
+          <!-- ダミー投票数＆スプリント上限 -->
+          <div class="p-4 rounded-2xl border space-y-3" style="background-color: ${t.background}; border-color: ${t.secondary};">
+            <div>
+              <label class="block text-sm font-black mb-1">📊 各馬へのダミー投票数（オッズ調整用）</label>
+              <select onchange="UIManager.updateSetting('dummyVotesPerHorse', Number(this.value))" class="w-full p-2 rounded-xl font-bold border bg-white">
+                ${[0, 1, 2, 3, 5].map(v => `<option value="${v}" ${s.dummyVotesPerHorse === v ? "selected" : ""}>各馬 ${v} 票${v === 1 ? '（標準）' : ''}</option>`).join("")}
+              </select>
+            </div>
+            <div>
+              <label class="block text-sm font-black mb-1">🔥 スプリントの1レース最大発生回数</label>
+              <select onchange="UIManager.updateSetting('maxSprints', Number(this.value))" class="w-full p-2 rounded-xl font-bold border bg-white">
+                <option value="0" ${s.maxSprints === 0 ? "selected" : ""}>なし（0回）</option>
+                <option value="1" ${s.maxSprints === 1 ? "selected" : ""}>最大 1回</option>
+                <option value="2" ${s.maxSprints === 2 ? "selected" : ""}>最大 2回（標準）</option>
+                <option value="3" ${s.maxSprints === 3 ? "selected" : ""}>最大 3回</option>
+              </select>
+            </div>
+          </div>
+
+          <!-- コース重要能力の表示＆投票情報表示 -->
+          <div class="p-4 rounded-2xl border space-y-3" style="background-color: ${t.background}; border-color: ${t.secondary};">
+            <div>
+              <label class="block text-sm font-black mb-1">🧭 コース重要能力の事前表示</label>
+              <select onchange="UIManager.updateSetting('showKeyStats', this.value === 'true')" class="w-full p-2 rounded-xl font-bold border bg-white">
+                <option value="true" ${s.showKeyStats ? "selected" : ""}>表示する（標準）</option>
+                <option value="false" ${!s.showKeyStats ? "selected" : ""}>非表示にする（上級者向け）</option>
+              </select>
+            </div>
+            <div>
+              <label class="block text-sm font-black mb-1">🗳️ レース結果での投票情報表示</label>
+              <select onchange="UIManager.updateSetting('voteVisibility', this.value)" class="w-full p-2 rounded-xl font-bold border bg-white">
+                <option value="public" ${s.voteVisibility === "public" ? "selected" : ""}>プレイヤー名＋予想した馬</option>
+                <option value="counts_only" ${s.voteVisibility === "counts_only" ? "selected" : ""}>馬ごとの投票数のみ</option>
+                <option value="hidden" ${s.voteVisibility === "hidden" ? "selected" : ""}>投票情報を非表示</option>
+              </select>
+            </div>
+          </div>
+
+          <!-- レースごとの順位表示方法（仕様10-1） -->
+          <div class="p-4 rounded-2xl border" style="background-color: ${t.background}; border-color: ${t.secondary};">
+            <label class="block text-sm font-black mb-1">🏅 レースごとの中間順位表示</label>
+            <p class="text-xs mb-2" style="color: ${t.subText};">5レース終了後の最終結果では全員分が表示されます</p>
+            <select onchange="UIManager.updateSetting('rankingVisibility', this.value)" class="w-full p-2.5 rounded-xl font-bold border bg-white">
+              <option value="all" ${s.rankingVisibility === "all" ? "selected" : ""}>順位とポイントを表示</option>
+              <option value="rank_only" ${s.rankingVisibility === "rank_only" ? "selected" : ""}>順位のみ表示</option>
+              <option value="self_only" ${s.rankingVisibility === "self_only" ? "selected" : ""}>他人の順位を隠し自分のポイントだけ表示</option>
+            </select>
+          </div>
+
+        </div>
+
+        <div class="flex flex-wrap justify-between gap-3">
+          <button onclick="UIManager.navigate('${mode === 'create' ? 'title' : 'lobby'}')"
+                  class="btn-pop px-6 py-3 rounded-2xl font-extrabold text-sm bg-slate-200 text-slate-700">
+            ← 戻る
+          </button>
+          <button onclick="UIManager.confirmRoomSettings('${mode}')"
+                  class="btn-pop px-8 py-3 rounded-2xl font-black text-base text-white shadow-lg"
+                  style="background-color: ${t.primary};">
+            ${mode === "create" ? "🏟️ この設定でルームを作成する" : "✓ 設定を保存して待機室へ"}
+          </button>
+        </div>
+      </div>
+    `;
+  },
+
+  updateSetting(key, value) {
+    this.roomSettings[key] = value;
+    if (this.roomSettings.minStake > this.roomSettings.maxStake) {
+      this.roomSettings.maxStake = this.roomSettings.minStake;
+    }
+    this.render();
+  },
+
+  confirmRoomSettings(mode) {
+    Storage.saveRoomSettings(this.roomSettings);
+    if (mode === "create") {
+      OnlineEngine.createRoom(this.playerProfile, this.roomSettings);
+      this.navigate("lobby");
+    } else if (OnlineEngine.room) {
+      OnlineEngine.room.settings = { ...this.roomSettings };
+      OnlineEngine.syncRoomState("SETTINGS_UPDATED");
+      this.navigate("lobby");
+      this.showToast("ルーム設定を更新しました！", "success");
+    }
+  },
+
+  /* --------------------------------------------------------------------------
+   * 画面3：ルーム参加画面 (renderJoinRoomScreen)
+   * -------------------------------------------------------------------------- */
+  renderJoinRoomScreen() {
+    const t = Config.ui.THEME;
+    return `
+      ${this._renderHeader("ルームに参加する")}
+      <div class="flex-grow flex items-center justify-center p-2 animate-slide-up">
+        <div class="w-full max-w-md rounded-3xl p-6 sm:p-8 shadow-xl text-center border-2"
+             style="background-color: ${t.card}; border-color: ${t.secondary};">
+          <div class="text-4xl mb-2">🔑</div>
+          <h2 class="text-2xl font-black mb-2">ルーム番号を入力</h2>
+          <p class="text-xs sm:text-sm font-bold mb-6" style="color: ${t.subText};">
+            ルーム作成者から共有された6桁の数字を入力してください。
+          </p>
+
+          <input type="text"
+                 inputmode="numeric"
+                 maxlength="6"
+                 placeholder="例: 123456"
+                 value="${this.joinCodeInput}"
+                 oninput="UIManager.joinCodeInput = this.value.replace(/[^0-9]/g, '')"
+                 class="w-full text-center text-3xl tracking-[0.4em] font-black py-4 rounded-2xl border-4 mb-6 focus:outline-none"
+                 style="border-color: ${t.primary}; background-color: ${t.background};" />
+
+          <div class="flex gap-3">
+            <button onclick="UIManager.navigate('title')"
+                    class="btn-pop flex-1 py-3.5 rounded-2xl font-extrabold text-sm bg-slate-200 text-slate-700">
+              戻る
+            </button>
+            <button onclick="UIManager.submitJoinRoom()"
+                    class="btn-pop flex-1 py-3.5 rounded-2xl font-black text-base text-white shadow-lg"
+                    style="background-color: ${t.primary};">
+              参加する
+            </button>
+          </div>
+        </div>
+      </div>
+    `;
+  },
+
+  submitJoinRoom() {
+    if (OnlineEngine.joinRoom(this.joinCodeInput, this.playerProfile)) {
+      this.navigate("lobby");
+    }
+  },
+
+  /* --------------------------------------------------------------------------
+   * 画面4：待機室画面 (renderLobbyScreen)
+   * -------------------------------------------------------------------------- */
+  renderLobbyScreen() {
+    const t = Config.ui.THEME;
+    const room = OnlineEngine.room;
+    if (!room) return this.renderTitleScreen();
+
+    const isHost = room.hostId === OnlineEngine.localPlayerId;
+    const s = room.settings;
+
+    return `
+      ${this._renderHeader("ルーム待機室")}
+      <div class="grid grid-cols-1 lg:grid-cols-3 gap-5 animate-slide-up">
+        
+        <!-- 左カラム：ルーム番号＆現在のルール設定 -->
+        <div class="rounded-3xl p-5 shadow-lg flex flex-col justify-between" style="background-color: ${t.card};">
+          <div>
+            <div class="rounded-2xl p-4 text-center mb-4 border-2"
+                 style="background-color: ${t.background}; border-color: ${t.primary};">
+              <div class="text-xs font-extrabold mb-1" style="color: ${t.subText};">ルーム番号（友人に共有）</div>
+              <div class="text-3xl sm:text-4xl font-black tracking-widest mb-2" style="color: ${t.primary};">
+                ${room.code}
+              </div>
+              <button onclick="UIManager.copyRoomCode('${room.code}')"
+                      class="btn-pop px-4 py-1.5 rounded-xl text-xs font-extrabold bg-white shadow border">
+                📋 番号をコピー
+              </button>
+            </div>
+
+            <h3 class="text-sm font-black mb-2 flex items-center justify-between">
+              <span>⚙️ 現在のルーム設定</span>
+              ${isHost ? `<button onclick="UIManager.navigate('roomSettings')" class="text-xs font-extrabold underline" style="color: ${t.primary};">設定変更</button>` : ""}
+            </h3>
+            <ul class="text-xs font-bold space-y-2 p-3.5 rounded-2xl" style="background-color: ${t.background};">
+              <li class="flex justify-between"><span>参加人数枠：</span><span>${s.maxPlayers}人（不足分はCPU）</span></li>
+              <li class="flex justify-between"><span>予想時間：</span><span>${s.predictionTimeSec / 60}分（${s.predictionTimeSec}秒）</span></li>
+              <li class="flex justify-between"><span>賭け方式：</span><span>${s.betMode === 'fixed' ? `固定 (${s.fixedStake}pt)` : `自由 (${s.minStake}〜${s.maxStake}pt)`}</span></li>
+              <li class="flex justify-between"><span>ダミー投票：</span><span>各馬 ${s.dummyVotesPerHorse} 票</span></li>
+              <li class="flex justify-between"><span>重要能力表示：</span><span>${s.showKeyStats ? 'あり' : '非表示'}</span></li>
+              <li class="flex justify-between"><span>スプリント上限：</span><span>${s.maxSprints === 0 ? 'なし' : `最大${s.maxSprints}回`}</span></li>
+            </ul>
+
+            <div class="mt-3 p-3 rounded-xl bg-amber-50 border border-amber-200 text-[11px] font-bold text-amber-800">
+              💡 オンライン通信仕様（WebSocket）：同じルーム番号を入力すると人間同士でオンライン対戦できます。1人のまま開始すると残り${s.maxPlayers - room.players.length}枠にCPUが自動参加します。
+            </div>
+          </div>
+
+          <div class="mt-5 flex flex-col gap-2">
+            ${isHost ? `
+              <button onclick="UIManager.startMatch()"
+                      class="btn-pop w-full py-4 rounded-2xl font-black text-lg text-white shadow-lg"
+                      style="background: linear-gradient(135deg, ${t.success}, #2E7D32);">
+                🏁 試合を開始する！
+              </button>
+            ` : `
+              <div class="p-3 rounded-2xl text-center text-xs font-black bg-blue-50 text-blue-700">
+                ホストが試合を開始するのを待っています...
+              </div>
+            `}
+            <button onclick="UIManager.leaveRoomAndGoTitle()"
+                    class="btn-pop w-full py-2.5 rounded-xl font-bold text-xs bg-slate-200 text-slate-700">
+              退出する
+            </button>
+          </div>
+        </div>
+
+        <!-- 右カラム：参加者アバター一覧 -->
+        <div class="lg:col-span-2 rounded-3xl p-5 shadow-lg" style="background-color: ${t.card};">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
+            <h2 class="text-lg font-black">
+              👥 参加者一覧（${room.players.length} / ${s.maxPlayers}人）
+            </h2>
+            <button onclick="UIManager.openAvatarSelector()"
+                    class="btn-pop px-3.5 py-1.5 rounded-xl text-xs font-extrabold shadow-sm"
+                    style="background-color: ${t.accent};">
+              🎨 アバター変更
+            </button>
+          </div>
+
+          <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
+            ${room.players.map(p => `
+              <div class="p-3 rounded-2xl border-2 flex flex-col items-center text-center relative"
+                   style="background-color: ${t.background}; border-color: ${p.id === room.hostId ? t.accent : t.secondary};">
+                ${AvatarEngine.renderAvatarHtml(p.avatarId, 54, p.isDisqualified, p.id === room.hostId)}
+                <div class="font-black text-sm mt-2 truncate w-full">${this._escapeHtml(p.name)}</div>
+                <span class="text-[10px] font-bold px-2 py-0.5 rounded-full mt-1 bg-white text-slate-600">
+                  ${p.id === room.hostId ? "👑 ホスト" : "参加者"}
+                </span>
+              </div>
+            `).join("")}
+
+            ${Array.from({ length: Math.max(0, s.maxPlayers - room.players.length) }).map(() => `
+              <div class="p-3 rounded-2xl border-2 border-dashed flex flex-col items-center justify-center text-center opacity-60"
+                   style="border-color: ${t.secondary};">
+                <div class="w-12 h-12 rounded-full bg-slate-200 flex items-center justify-center text-lg">🤖</div>
+                <div class="font-bold text-xs mt-2 text-slate-500">CPU自動補充枠</div>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+
+      </div>
+    `;
+  },
+
+  copyRoomCode(code) {
+    const tempInput = document.createElement("input");
+    tempInput.value = code;
+    document.body.appendChild(tempInput);
+    tempInput.select();
+    document.execCommand("copy");
+    document.body.removeChild(tempInput);
+    this.showToast(`ルーム番号「${code}」をコピーしました！`, "success");
+  },
+
+  leaveRoomAndGoTitle() {
+    OnlineEngine.leaveRoom();
+    this.navigate("title");
+  },
+
+  /* --------------------------------------------------------------------------
+   * 画面6：予想画面 (renderPredictionScreen)
+   * -------------------------------------------------------------------------- */
+  renderPredictionScreen() {
+    const t = Config.ui.THEME;
+    const room = OnlineEngine.room;
+    const race = room.races[room.currentRaceIndex];
+    const cond = race.courseCondition;
+    const s = room.settings;
+    const myPred = race.predictions[OnlineEngine.localPlayerId];
+    const isSubmitted = Boolean(myPred);
+
+    // 予想完了プレイヤー名のみ表示（誰がどの馬を選んだかは非公開・仕様7-1）
+    const completedPlayers = room.players.filter(p => !p.isDisqualified && race.predictions[p.id]);
+
+    return `
+      ${this._renderHeader(`第 ${race.raceNumber} レース / 全 ${Config.game.TOTAL_RACES} レース － 1着予想タイム`, true)}
+      
+      <div class="space-y-4 animate-slide-up">
+        <!-- コース条件＆制限時間バー -->
+        <div class="rounded-3xl p-4 sm:p-5 shadow-md flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-4"
+             style="background-color: ${t.card};">
+          <div class="flex flex-wrap items-center gap-2 sm:gap-3">
+            <span class="px-3 py-1.5 rounded-xl font-black text-sm text-white" style="background-color: ${t.primary};">
+              📏 ${cond.distance.name}（${cond.distance.meters}m）
+            </span>
+            <span class="px-3 py-1.5 rounded-xl font-black text-sm bg-sky-100 text-sky-900">
+              ${cond.weather.icon} 天候：${cond.weather.name}
+            </span>
+            <span class="px-3 py-1.5 rounded-xl font-black text-sm bg-emerald-100 text-emerald-900">
+              🏟️ コース：${cond.courseType.name}
+            </span>
+            ${s.showKeyStats ? `
+              <span class="px-3 py-1.5 rounded-xl font-black text-sm bg-amber-100 text-amber-900">
+                ⭐ 重要能力：${cond.courseType.keyStats.map(k => Config.text.STAT_LABELS[k]).join(" ＋ ")}
+              </span>
+            ` : `
+              <span class="px-3 py-1.5 rounded-xl font-black text-sm bg-slate-200 text-slate-700">
+                🔒 重要能力：非公開設定
+              </span>
+            `}
+            ${cond.specialEffect.id !== "none" ? `
+              <span class="px-3 py-1.5 rounded-xl font-black text-sm bg-purple-100 text-purple-900">
+                ✨ 特殊効果：${cond.specialEffect.name}（${cond.specialEffect.desc}）
+              </span>
+            ` : ""}
+          </div>
+
+          <div class="flex items-center justify-between lg:justify-end gap-3 px-4 py-2 rounded-2xl shrink-0"
+               style="background-color: ${t.background};">
+            <span class="text-xs font-extrabold" style="color: ${t.subText};">残り予想時間</span>
+            <span id="predictionTimerDisplay" class="text-2xl font-black tabular-nums" style="color: ${t.danger};">
+              ${this._formatSeconds(this.predictionRemainingSec)}
+            </span>
+          </div>
+        </div>
+
+        <!-- 出走馬4頭カード一覧（仕様17-4） -->
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+          ${race.horses.map((horse, idx) => {
+            const isSelected = (isSubmitted ? myPred.horseId : this.selectedHorseId) === horse.id;
+            const ab = Data.abilities[horse.ability];
+            const isAbilityDisabled = cond.specialEffect.id === "disable_ability";
+            const laneBadges = ["1枠・白", "2枠・黒", "3枠・赤", "4枠・青"];
+            const laneColors = ["bg-slate-100 text-slate-800 border-slate-300", "bg-slate-800 text-white", "bg-red-500 text-white", "bg-blue-500 text-white"];
+
+            return `
+              <div onclick="${isSubmitted ? '' : `UIManager.selectHorseForPrediction('${horse.id}')`}"
+                   class="rounded-3xl p-4 sm:p-5 shadow-md transition-all border-4 ${isSubmitted ? 'cursor-default' : 'cursor-pointer hover:shadow-xl'}"
+                   style="background-color: ${t.card}; border-color: ${isSelected ? t.accent : 'transparent'};">
+                
+                <div class="flex items-center justify-between gap-2 mb-3">
+                  <div class="flex items-center gap-2.5">
+                    <span class="px-2.5 py-1 rounded-xl text-xs font-black border ${laneColors[idx]}">
+                      ${laneBadges[idx]}
+                    </span>
+                    <h3 class="text-lg sm:text-xl font-black">${horse.name}</h3>
+                  </div>
+                  ${isSelected ? `
+                    <span class="px-3 py-1 rounded-full text-xs font-black bg-yellow-400 text-slate-900 shadow-sm">
+                      ✓ 予想選択中
+                    </span>
+                  ` : ""}
+                </div>
+
+                <!-- 4能力バー（基本値0～100） -->
+                <div class="grid grid-cols-2 gap-x-4 gap-y-2 mb-3 p-3 rounded-2xl" style="background-color: ${t.background};">
+                  ${["speed", "stamina", "accel", "stability"].map(statKey => {
+                    const val = horse[statKey];
+                    const isKey = s.showKeyStats && cond.courseType.keyStats.includes(statKey);
+                    return `
+                      <div>
+                        <div class="flex justify-between text-xs font-extrabold mb-0.5">
+                          <span class="${isKey ? 'text-amber-600' : ''}">
+                            ${Config.text.STAT_LABELS[statKey]}${isKey ? ' ★' : ''}
+                          </span>
+                          <span>${val}</span>
+                        </div>
+                        <div class="w-full h-2 bg-white rounded-full overflow-hidden">
+                          <div class="h-full rounded-full" style="width: ${val}%; background-color: ${isKey ? '#F59E0B' : t.primary};"></div>
+                        </div>
+                      </div>
+                    `;
+                  }).join("")}
+                </div>
+
+                <!-- 特殊能力ボックス -->
+                <div class="p-3 rounded-2xl border ${isAbilityDisabled ? 'bg-slate-100 border-slate-300 opacity-60' : 'bg-blue-50/70 border-blue-200'}">
+                  <div class="flex items-center justify-between mb-0.5">
+                    <span class="text-xs font-black text-blue-700">
+                      ⚡ 特殊能力：${horse.ability}
+                    </span>
+                    ${isAbilityDisabled ? `<span class="text-[10px] font-black text-red-600">※コース効果で無効</span>` : ""}
+                  </div>
+                  <p class="text-xs font-bold text-slate-600">
+                    ${ab ? ab.description : ""}
+                  </p>
+                </div>
+              </div>
+            `;
+          }).join("")}
+        </div>
+
+        <!-- 下部：賭けポイント設定＆決定ボタン＆予想完了プレイヤー一覧 -->
+        <div class="rounded-3xl p-4 sm:p-5 shadow-md flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-4"
+             style="background-color: ${t.card};">
+          
+          <!-- 賭けポイント入力 -->
+          <div class="flex flex-wrap items-center gap-3">
+            <span class="text-sm font-black">🪙 賭けポイント：</span>
+            ${s.betMode === "fixed" ? `
+              <span class="px-4 py-2 rounded-xl font-black text-base bg-amber-100 text-amber-900">
+                固定 ${s.fixedStake} pt
+              </span>
+            ` : `
+              <div class="flex items-center gap-2">
+                <button ${isSubmitted ? 'disabled' : ''} onclick="UIManager.adjustStake(-${Config.game.STAKE_STEP})"
+                        class="btn-pop w-10 h-10 rounded-xl font-black text-lg bg-slate-200 disabled:opacity-50">-</button>
+                <span class="px-4 py-2 rounded-xl font-black text-lg min-w-[110px] text-center"
+                      style="background-color: ${t.background};">
+                  ${isSubmitted ? myPred.stake : this.selectedStake} pt
+                </span>
+                <button ${isSubmitted ? 'disabled' : ''} onclick="UIManager.adjustStake(${Config.game.STAKE_STEP})"
+                        class="btn-pop w-10 h-10 rounded-xl font-black text-lg bg-slate-200 disabled:opacity-50">+</button>
+              </div>
+            `}
+            <span class="text-xs font-bold" style="color: ${t.subText};">
+              ※累計ポイントがマイナスでも賭けられます
+            </span>
+          </div>
+
+          <!-- 予想完了プレイヤー表示（名前のみ・仕様7-1） -->
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="text-xs font-black mr-1" style="color: ${t.subText};">
+              予想完了（${completedPlayers.length}/${room.players.filter(p => !p.isDisqualified).length}人）：
+            </span>
+            ${completedPlayers.map(p => `
+              <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-extrabold bg-emerald-100 text-emerald-800">
+                ${AvatarEngine.renderAvatarHtml(p.avatarId, 18)}
+                ${this._escapeHtml(p.name)}
+              </span>
+            `).join("")}
+          </div>
+
+          <!-- 決定ボタン -->
+          <div class="shrink-0">
+            ${isSubmitted ? `
+              <div class="px-6 py-3 rounded-2xl font-black text-sm text-center bg-emerald-500 text-white">
+                ✓ 予想完了！他プレイヤーを待機中...
+              </div>
+            ` : `
+              <button onclick="UIManager.submitHumanPrediction()"
+                      class="btn-pop w-full lg:w-auto px-8 py-3.5 rounded-2xl font-black text-base text-white shadow-lg"
+                      style="background: linear-gradient(135deg, ${t.primary}, #1E88E5);">
+                🎯 この馬で予想を確定する！
+              </button>
+            `}
+          </div>
+        </div>
+      </div>
+    `;
+  },
+
+  selectHorseForPrediction(horseId) {
+    this.selectedHorseId = horseId;
+    this.render();
+  },
+
+  adjustStake(delta) {
+    const s = OnlineEngine.room.settings;
+    this.selectedStake = Math.max(s.minStake, Math.min(s.maxStake, this.selectedStake + delta));
+    this.render();
+  },
+
+  /* --------------------------------------------------------------------------
+   * 画面7：レース画面 (renderRaceScreen)
+   * -------------------------------------------------------------------------- */
+  renderRaceScreen() {
+    const t = Config.ui.THEME;
+    const room = OnlineEngine.room;
+    const race = room.races[room.currentRaceIndex];
+    const cond = race.courseCondition;
+    const myPred = race.predictions[OnlineEngine.localPlayerId];
+    const myHorse = myPred && myPred.horseId ? race.horses.find(h => h.id === myPred.horseId) : null;
+
+    return `
+      ${this._renderHeader(`第 ${race.raceNumber} レース 実況中継（${cond.distance.name} ${cond.distance.meters}m / ${cond.weather.name}）`, true)}
+      <div class="rounded-3xl p-3 sm:p-5 shadow-xl flex flex-col gap-3 animate-slide-up" style="background-color: ${t.card};">
+        
+        <!-- 上部ステータスバー（自分の予想馬と出走4頭枠番） -->
+        <div class="flex flex-wrap items-center justify-between gap-2 px-2">
+          <div class="flex flex-wrap items-center gap-2">
+            ${race.horses.map((h, i) => `
+              <span class="px-2.5 py-1 rounded-xl text-xs font-black border ${myHorse && myHorse.id === h.id ? 'bg-yellow-300 border-yellow-500 text-slate-900' : 'bg-slate-100 text-slate-700'}">
+                ${i + 1}枠: ${h.name}${myHorse && myHorse.id === h.id ? ' ★予想' : ''}
+              </span>
+            `).join("")}
+          </div>
+          <div class="text-xs font-extrabold" style="color: ${t.subText};">
+            ✨ 黄色発光＝スプリント ／ ⚡水色リング＝特殊能力発動
+          </div>
+        </div>
+
+        <!-- 2D横スクロールレースキャンバス -->
+        <div class="w-full h-[340px] sm:h-[420px] rounded-2xl overflow-hidden shadow-inner border-2"
+             style="border-color: ${t.secondary};">
+          <canvas id="raceCanvas"></canvas>
+        </div>
+
+        <!-- 参加者アバター一覧（仕様16-4：レース中の参加者情報） -->
+        <div class="flex flex-wrap items-center gap-2 pt-1">
+          <span class="text-xs font-black" style="color: ${t.subText};">観戦中プレイヤー：</span>
+          ${room.players.map(p => `
+            <div class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold"
+                 style="background-color: ${t.background};">
+              ${AvatarEngine.renderAvatarHtml(p.avatarId, 24, p.isDisqualified)}
+              <span>${this._escapeHtml(p.name)}</span>
+            </div>
+          `).join("")}
+        </div>
+      </div>
+    `;
+  },
+
+  _mountRaceCanvas() {
+    const canvas = document.getElementById("raceCanvas");
+    const room = OnlineEngine.room;
+    if (!canvas || !room) return;
+    const race = room.races[room.currentRaceIndex];
+
+    RaceRenderer.startRaceAnimation(canvas, race.simResult, race.courseCondition, () => {
+      this.startRaceResultPresentation();
+    });
+  },
+
+  /* --------------------------------------------------------------------------
+   * 画面8：レース結果画面 (renderResultScreen)
+   * 仕様6-4：1着を大きく表示→2着→3着→4着発表→レース結果表表示
+   * -------------------------------------------------------------------------- */
+  renderResultScreen() {
+    const t = Config.ui.THEME;
+    const room = OnlineEngine.room;
+    const race = room.races[room.currentRaceIndex];
+    const ranked = race.simResult.rankedStates;
+    const step = this.podiumRevealStep;
+    const voteVis = room.settings.voteVisibility;
+
+    const first = ranked[0];
+    const myPred = race.predictions[OnlineEngine.localPlayerId];
+    const isHit = myPred && myPred.horseId === first.horse.id;
+    const myLastHistory = room.players.find(p => p.id === OnlineEngine.localPlayerId)?.history.slice(-1)[0];
+
+    return `
+      ${this._renderHeader(`第 ${race.raceNumber} レース 結果発表`)}
+      <div class="space-y-4 animate-slide-up">
+        
+        <!-- 1着馬のビッグ表示（仕様6-4-1） -->
+        <div class="rounded-3xl p-6 text-center shadow-xl border-4 relative overflow-hidden"
+             style="background: linear-gradient(135deg, #FFFDE7, #FFF8E1); border-color: ${t.accent};">
+          <div class="inline-block px-4 py-1 rounded-full bg-yellow-400 text-slate-900 font-black text-sm mb-2 shadow">
+            🏆 1着 優勝馬
+          </div>
+          <h2 class="text-3xl sm:text-5xl font-black text-slate-900 mb-2">
+            ${first.horse.name}
+          </h2>
+          <div class="text-base sm:text-lg font-black text-amber-700 mb-3">
+            最終オッズ：${race.finalOdds[first.horse.id].display} 倍
+          </div>
+
+          ${step >= 5 && myLastHistory ? `
+            <div class="inline-block px-5 py-2.5 rounded-2xl font-black text-base text-white shadow-md ${isHit ? 'bg-emerald-500' : 'bg-rose-500'}">
+              ${myLastHistory.timedOut
+                ? "⏰ 予想時間切れのため累計ポイントが 0 にリセットされました"
+                : isHit
+                  ? `🎉 予想的中！ +${myLastHistory.earned.toLocaleString()} pt 獲得！`
+                  : `💦 予想ハズレ… ${myLastHistory.earned.toLocaleString()} pt`}
+            </div>
+          ` : ""}
+        </div>
+
+        <!-- 2着〜4着の順次発表＆結果表（仕様6-4-2〜5） -->
+        <div class="rounded-3xl p-5 shadow-lg" style="background-color: ${t.card};">
+          <div class="flex items-center justify-between mb-3">
+            <h3 class="text-lg font-black">📋 レース結果表</h3>
+            ${step < 5 ? `
+              <button onclick="UIManager.skipPodiumReveal()" class="text-xs font-extrabold underline" style="color: ${t.primary};">
+                すべて表示する ⏩
+              </button>
+            ` : ""}
+          </div>
+
+          <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse">
+              <thead>
+                <tr class="border-b-2 text-xs font-black" style="border-color: ${t.secondary}; color: ${t.subText};">
+                  <th class="py-2.5 px-3">着順</th>
+                  <th class="py-2.5 px-3">馬名</th>
+                  <th class="py-2.5 px-3">最終オッズ</th>
+                  ${voteVis !== "hidden" ? `<th class="py-2.5 px-3">投票情報</th>` : ""}
+                </tr>
+              </thead>
+              <tbody class="divide-y text-sm font-bold">
+                ${ranked.map((st, idx) => {
+                  const rankNum = idx + 1;
+                  if (rankNum > step) return "";
+                  const oddsInfo = race.finalOdds[st.horse.id];
+                  const voters = room.players.filter(p => race.predictions[p.id]?.horseId === st.horse.id);
+
+                  return `
+                    <tr class="animate-slide-up ${rankNum === 1 ? 'bg-yellow-50/70' : ''}">
+                      <td class="py-3 px-3 font-black text-base">
+                        ${rankNum === 1 ? "🥇 1着" : rankNum === 2 ? "🥈 2着" : rankNum === 3 ? "🥉 3着" : "4着"}
+                      </td>
+                      <td class="py-3 px-3 font-black">${st.horse.name}</td>
+                      <td class="py-3 px-3 font-black text-blue-600">${oddsInfo.display} 倍</td>
+                      ${voteVis !== "hidden" ? `
+                        <td class="py-3 px-3">
+                          ${voteVis === "counts_only" ? `
+                            <span class="px-2.5 py-1 rounded-lg bg-slate-100 text-xs font-extrabold">
+                              投票数：${oddsInfo.votes} 票
+                            </span>
+                          ` : `
+                            <div class="flex flex-wrap gap-1.5">
+                              ${voters.length === 0 ? `<span class="text-xs text-slate-400">投票なし</span>` : voters.map(v => `
+                                <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold bg-blue-50 border border-blue-200">
+                                  ${AvatarEngine.renderAvatarHtml(v.avatarId, 20, v.isDisqualified)}
+                                  ${this._escapeHtml(v.name)} (${race.predictions[v.id].stake}pt)
+                                </span>
+                              `).join("")}
+                            </div>
+                          `}
+                        </td>
+                      ` : ""}
+                    </tr>
+                  `;
+                }).join("")}
+              </tbody>
+            </table>
+          </div>
+
+          ${step >= 5 ? `
+            <div class="mt-6 flex justify-end">
+              <button onclick="UIManager.goAfterRaceResult()"
+                      class="btn-pop px-8 py-3.5 rounded-2xl font-black text-base text-white shadow-lg"
+                      style="background-color: ${t.primary};">
+                ${race.raceNumber >= Config.game.TOTAL_RACES ? "🏆 最終結果発表へ！" : "📊 中間順位を見る →"}
+              </button>
+            </div>
+          ` : ""}
+        </div>
+      </div>
+    `;
+  },
+
+  skipPodiumReveal() {
+    if (this.podiumInterval) {
+      clearInterval(this.podiumInterval);
+      this.podiumInterval = null;
+    }
+    this.podiumRevealStep = 5;
+    this.render();
+  },
+
+  goAfterRaceResult() {
+    const room = OnlineEngine.room;
+    if (room.currentRaceIndex + 1 >= Config.game.TOTAL_RACES) {
+      room.status = "finished";
+      if (room.hostId === OnlineEngine.localPlayerId) {
+        OnlineEngine.syncRoomState("MATCH_FINISHED");
+      }
+      OnlineEngine.startRoomCloseTimer(() => {
+        this.showModal("ルーム解散", "最終結果表示から5分が経過したため、ルームが自動解散しました。");
+        this.navigate("title");
+      });
+      this.navigate("finalResult");
+    } else {
+      this.navigate("midRanking");
+    }
+  },
+
+  /* --------------------------------------------------------------------------
+   * 画面9：中間順位画面 (renderMidRankingScreen)
+   * 仕様10-1：ルーム設定（順位とポイント / 順位のみ / 自分のポイントのみ）に従う
+   * -------------------------------------------------------------------------- */
+  renderMidRankingScreen() {
+    const t = Config.ui.THEME;
+    const room = OnlineEngine.room;
+    const standings = EconomyCore.calculateStandings(room.players);
+    const vis = room.settings.rankingVisibility;
+    const nextRaceNum = room.currentRaceIndex + 2;
+    const isHost = room.hostId === OnlineEngine.localPlayerId;
+
+    return `
+      ${this._renderHeader(`第 ${room.currentRaceIndex + 1} レース終了時点 － 中間順位`)}
+      <div class="rounded-3xl p-5 sm:p-6 shadow-xl max-w-3xl mx-auto w-full animate-slide-up" style="background-color: ${t.card};">
+        <h2 class="text-xl font-black mb-4">📊 現在のランキング</h2>
+
+        ${vis === "self_only" ? `
+          <div class="p-6 rounded-2xl text-center mb-4 border-2" style="background-color: ${t.background}; border-color: ${t.primary};">
+            <p class="text-xs font-bold mb-1" style="color: ${t.subText};">※ルーム設定により他プレイヤーの順位は非公開です</p>
+            <div class="text-lg font-black mb-2">${this._escapeHtml(this.playerProfile.name)} の累計ポイント</div>
+            <div class="text-4xl font-black" style="color: ${t.primary};">
+              ${(room.players.find(p => p.id === OnlineEngine.localPlayerId)?.points || 0).toLocaleString()} pt
+            </div>
+          </div>
+        ` : `
+          <div class="space-y-2.5 mb-6">
+            ${standings.map(p => {
+              const isMe = p.id === OnlineEngine.localPlayerId;
+              return `
+                <div class="flex items-center justify-between p-3 rounded-2xl border-2 ${isMe ? 'bg-blue-50/80 border-blue-400' : 'bg-slate-50 border-transparent'}">
+                  <div class="flex items-center gap-3">
+                    <span class="w-9 text-center font-black text-base ${p.rank === 1 ? 'text-amber-500' : 'text-slate-600'}">
+                      ${p.isDisqualified ? "失格" : `${p.rank}位`}
+                    </span>
+                    ${AvatarEngine.renderAvatarHtml(p.avatarId, Config.ui.AVATAR_ICON_SIZE, p.isDisqualified, p.id === room.hostId)}
+                    <div>
+                      <div class="font-black text-sm flex items-center gap-1.5">
+                        <span>${this._escapeHtml(p.name)}</span>
+                        ${isMe ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-blue-500 text-white">あなた</span>` : ""}
+                      </div>
+                    </div>
+                  </div>
+                  <div class="font-black text-base ${p.points < 0 ? 'text-rose-600' : 'text-slate-800'}">
+                    ${vis === "rank_only" ? "--- pt" : `${p.points.toLocaleString()} pt`}
+                  </div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        `}
+
+        <div class="flex justify-end">
+          ${isHost ? `
+            <button onclick="UIManager.prepareRacePrediction(${room.currentRaceIndex + 1})"
+                    class="btn-pop px-8 py-3.5 rounded-2xl font-black text-base text-white shadow-lg"
+                    style="background-color: ${t.primary};">
+              🏇 第 ${nextRaceNum} レースの予想へ進む →
+            </button>
+          ` : `
+            <div class="px-6 py-3 rounded-2xl font-black text-sm bg-blue-50 text-blue-700">
+              ホストが第 ${nextRaceNum} レースを開始するのを待っています...
+            </div>
+          `}
+        </div>
+      </div>
+    `;
+  },
+
+  /* --------------------------------------------------------------------------
+   * 画面10：最終結果画面 (renderFinalRankingScreen)
+   * 仕様10-3：上位3名を大きく表示＋全員の順位・アバター・累計ポイント・各レース予想結果
+   * -------------------------------------------------------------------------- */
+  renderFinalRankingScreen() {
+    const t = Config.ui.THEME;
+    const room = OnlineEngine.room;
+    const standings = EconomyCore.calculateStandings(room.players);
+    const top3 = standings.slice(0, 3);
+
+    return `
+      ${this._renderHeader("全5レース終了 － 最終結果発表！")}
+      <div class="space-y-5 animate-slide-up">
+        
+        <!-- 上位3名の表彰台ビッグ表示（仕様10-3-1 & 16-4） -->
+        <div class="rounded-3xl p-6 shadow-xl text-center border-4 relative overflow-hidden"
+             style="background: linear-gradient(135deg, #E3F2FD, #FFFDE7); border-color: ${t.accent};">
+          <h2 class="text-2xl sm:text-3xl font-black mb-5" style="color: ${t.primary};">
+            👑 競馬王 最終表彰台 👑
+          </h2>
+
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-4 items-end max-w-4xl mx-auto">
+            ${top3.map((p, idx) => {
+              const medals = ["🥇 1位", "🥈 2位", "🥉 3位"];
+              const bgCards = ["bg-yellow-100 border-yellow-400 sm:order-2 sm:scale-105", "bg-slate-100 border-slate-300 sm:order-1", "bg-orange-100 border-orange-300 sm:order-3"];
+              const avSize = idx === 0 ? 84 : 68;
+              return `
+                <div class="p-4 rounded-3xl border-4 shadow-md flex flex-col items-center ${bgCards[idx]}">
+                  <div class="text-lg font-black mb-2">${medals[idx]}（${p.rank}位）</div>
+                  ${AvatarEngine.renderAvatarHtml(p.avatarId, avSize, p.isDisqualified, p.id === room.hostId)}
+                  <div class="font-black text-base mt-2">${this._escapeHtml(p.name)}</div>
+                  <div class="text-xl font-black mt-1 ${p.points < 0 ? 'text-rose-600' : 'text-blue-700'}">
+                    ${p.points.toLocaleString()} pt
+                  </div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        </div>
+
+        <!-- 全員の最終順位＆各レース予想結果一覧（仕様10-3-2） -->
+        <div class="rounded-3xl p-5 shadow-lg" style="background-color: ${t.card};">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
+            <h3 class="text-lg font-black">📜 全員最終順位＆全レース予想履歴</h3>
+            <span class="text-xs font-bold" style="color: ${t.subText};">
+              ※ルームは5分後に自動解散します
+            </span>
+          </div>
+
+          <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse">
+              <thead>
+                <tr class="border-b-2 text-xs font-black" style="border-color: ${t.secondary}; color: ${t.subText};">
+                  <th class="py-2.5 px-2">順位</th>
+                  <th class="py-2.5 px-2">プレイヤー</th>
+                  <th class="py-2.5 px-2">累計ポイント</th>
+                  ${Array.from({ length: Config.game.TOTAL_RACES }).map((_, i) => `<th class="py-2.5 px-2">R${i + 1}予想</th>`).join("")}
+                </tr>
+              </thead>
+              <tbody class="divide-y text-xs sm:text-sm font-bold">
+                ${standings.map(p => `
+                  <tr class="${p.id === OnlineEngine.localPlayerId ? 'bg-blue-50/70' : ''}">
+                    <td class="py-3 px-2 font-black">${p.isDisqualified ? "最下位(失格)" : `${p.rank}位`}</td>
+                    <td class="py-3 px-2">
+                      <div class="flex items-center gap-2">
+                        ${AvatarEngine.renderAvatarHtml(p.avatarId, 34, p.isDisqualified, p.id === room.hostId)}
+                        <span class="font-black">${this._escapeHtml(p.name)}</span>
+                      </div>
+                    </td>
+                    <td class="py-3 px-2 font-black text-base ${p.points < 0 ? 'text-rose-600' : 'text-blue-700'}">
+                      ${p.points.toLocaleString()} pt
+                    </td>
+                    ${Array.from({ length: Config.game.TOTAL_RACES }).map((_, rIdx) => {
+                      const h = p.history[rIdx];
+                      if (!h) return `<td class="py-3 px-2 text-slate-400">-</td>`;
+                      if (h.timedOut) return `<td class="py-3 px-2 text-amber-600">時間切れ(0)</td>`;
+                      const horse = Data.horses.find(dh => dh.id === h.horseId);
+                      return `
+                        <td class="py-3 px-2">
+                          <div class="text-[11px] leading-tight">
+                            <span class="${h.hit ? 'text-emerald-600 font-black' : 'text-slate-600'}">
+                              ${h.hit ? "🎯" : "×"} ${horse ? horse.name : "-"}
+                            </span>
+                            <div class="text-[10px] ${h.earned >= 0 ? 'text-emerald-600' : 'text-rose-500'}">
+                              (${h.earned >= 0 ? '+' : ''}${h.earned})
+                            </div>
+                          </div>
+                        </td>
+                      `;
+                    }).join("")}
+                  </tr>
+                `).join("")}
+              </tbody>
+            </table>
+          </div>
+
+          <div class="mt-6 flex flex-wrap justify-between gap-3">
+            <button onclick="UIManager.leaveRoomAndGoTitle()"
+                    class="btn-pop px-6 py-3 rounded-2xl font-extrabold text-sm bg-slate-200 text-slate-700">
+              🏠 タイトル画面へ戻る
+            </button>
+            <button onclick="UIManager.rematchSameRoom()"
+                    class="btn-pop px-8 py-3 rounded-2xl font-black text-base text-white shadow-lg"
+                    style="background-color: ${t.primary};">
+              🔄 同じ設定でもう一度遊ぶ
+            </button>
+          </div>
+        </div>
+      </div>
+    `;
+  },
+
+  rematchSameRoom() {
+    const settings = OnlineEngine.room ? OnlineEngine.room.settings : this.roomSettings;
+    OnlineEngine.createRoom(this.playerProfile, settings);
+    this.navigate("lobby");
+  },
+
+  _escapeHtml(str) {
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#039;");
+  }
+};
+
+// ウィンドウ読み込み完了後にアプリケーション初期化
+window.onload = function () {
+  UIManager.init();
+};
+</script>
+</body>
+</html>
