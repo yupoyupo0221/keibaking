@@ -117,7 +117,7 @@ const Config = {
   // --------------------------------------------------------------------------
   // [networkConfig] WebSocketサーバー接続に関する設定
   // --------------------------------------------------------------------------
-  network: {
+  network: {wss://keibaking.onrender.com
     // 効果：接続先のWebSocketサーバーURLを指定する。
     // 注意：同一プロトコル（http->ws, https->wss）または指定のWebSocketサーバーアドレスを設定してください。
     WS_URL: (window.location.protocol === "https:" ? "wss://" : "ws://") + (window.location.host || "localhost:8080"),
