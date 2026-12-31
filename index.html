@@ -124,7 +124,9 @@ const Config = {
     // 効果：自動再接続の試行間隔（ミリ秒）
     RECONNECT_INTERVAL_MS: 3000,
     // 効果：WebSocket接続維持用ハートビート送信間隔（ミリ秒）
-    PING_INTERVAL_MS: 20000
+    PING_INTERVAL_MS: 20000,
+    // 効果：ルーム参加リクエストのタイムアウト時間（ミリ秒）
+    JOIN_TIMEOUT_MS: 8000
   },
 
   // --------------------------------------------------------------------------
@@ -1865,11 +1867,14 @@ const CpuEngine = {
 const OnlineEngine = {
   ws: null,
   wsUrl: Config.network.WS_URL,
+  wsStatus: "connecting", // "connecting" | "connected" | "disconnected"
   wsConnected: false,
   reconnectTimer: null,
   pingTimer: null,
+  joinTimeoutTimer: null,
   pendingQueue: [],
   room: null,
+  pendingJoinCode: null,
   localPlayerId: null,
   disconnectTimers: {},
   closeRoomTimer: null,
@@ -1882,16 +1887,24 @@ const OnlineEngine = {
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
+    this.wsStatus = "connecting";
+    this._updateConnectionBadge();
+
     try {
       this.ws = new WebSocket(this.wsUrl);
     } catch (e) {
       console.warn("WebSocket初期化エラー:", e);
+      this.wsStatus = "disconnected";
+      this._updateConnectionBadge();
       this._scheduleReconnect();
       return;
     }
 
     this.ws.onopen = () => {
       this.wsConnected = true;
+      this.wsStatus = "connected";
+      this._updateConnectionBadge();
+
       if (this.reconnectTimer) {
         clearTimeout(this.reconnectTimer);
         this.reconnectTimer = null;
@@ -1904,12 +1917,17 @@ const OnlineEngine = {
         this.ws.send(JSON.stringify(msg));
       }
 
-      // 既にルームに入室中（切断後の再接続など）の場合は再接続通知
+      // 既にルームを作成・入室中の場合はサーバーへルーム状態を即時再登録・同期
       if (this.room && this.localPlayerId) {
-        this._send("RECONNECT", {
-          roomCode: this.room.code,
-          playerId: this.localPlayerId
-        });
+        if (this.room.hostId === this.localPlayerId) {
+          this._send("CREATE_ROOM", { room: this.room });
+          this.syncRoomState("HOST_RECONNECTED");
+        } else {
+          this._send("RECONNECT", {
+            roomCode: this.room.code,
+            playerId: this.localPlayerId
+          });
+        }
       }
     };
 
@@ -1925,7 +1943,10 @@ const OnlineEngine = {
     this.ws.onclose = () => {
       const wasConnected = this.wsConnected;
       this.wsConnected = false;
+      this.wsStatus = "disconnected";
+      this._updateConnectionBadge();
       this._stopPing();
+
       if (wasConnected && this.room && this.localPlayerId) {
         this.handleDisconnect(this.localPlayerId);
       }
@@ -1935,6 +1956,21 @@ const OnlineEngine = {
     this.ws.onerror = (err) => {
       console.warn("WebSocket通信エラー:", err);
     };
+  },
+
+  _updateConnectionBadge() {
+    const el = document.getElementById("wsStatusBadge");
+    if (!el) return;
+    if (this.wsStatus === "connected") {
+      el.className = "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-black bg-emerald-400/20 text-white border border-emerald-200/40";
+      el.innerHTML = `<span class="w-2 h-2 rounded-full bg-emerald-300 animate-pulse"></span>オンライン接続中`;
+    } else if (this.wsStatus === "connecting") {
+      el.className = "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-black bg-amber-400/20 text-white border border-amber-200/40";
+      el.innerHTML = `<span class="w-2 h-2 rounded-full bg-amber-300 animate-bounce"></span>サーバー起動/接続中...`;
+    } else {
+      el.className = "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-black bg-rose-500/40 text-white border border-rose-200/40";
+      el.innerHTML = `<span class="w-2 h-2 rounded-full bg-rose-300"></span>再接続待機中`;
+    }
   },
 
   _scheduleReconnect() {
@@ -1962,15 +1998,23 @@ const OnlineEngine = {
   },
 
   _send(type, payload) {
+    const targetCode = this.room
+      ? this.room.code
+      : (this.pendingJoinCode || (payload && (payload.code || payload.roomCode || (payload.room && payload.room.code))) || null);
+
     const packet = {
       type,
       payload,
-      roomCode: this.room ? this.room.code : (payload && payload.code ? payload.code : null),
+      roomCode: targetCode,
       senderId: this.localPlayerId
     };
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(packet));
     } else {
+      // 同じROOM_SYNCが重複してキューに溜まらないよう最新のみ保持
+      if (type === "ROOM_SYNC") {
+        this.pendingQueue = this.pendingQueue.filter(p => p.type !== "ROOM_SYNC");
+      }
       this.pendingQueue.push(packet);
       this._connectWebSocket();
     }
@@ -1988,8 +2032,17 @@ const OnlineEngine = {
     });
   },
 
+  _clearJoinTimeout() {
+    if (this.joinTimeoutTimer) {
+      clearTimeout(this.joinTimeoutTimer);
+      this.joinTimeoutTimer = null;
+    }
+    this.pendingJoinCode = null;
+  },
+
   _handleServerMessage(msg) {
     if (!msg) return;
+    // 自分が送信したブロードキャストメッセージの自己受信を無視（サーバー強制同期を除く）
     if (msg.senderId && msg.senderId === this.localPlayerId && msg.type !== "ROOM_SYNC_FORCE") return;
 
     const payload = msg.payload || {};
@@ -2005,11 +2058,13 @@ const OnlineEngine = {
         }
         break;
 
-      case "JOIN_REQUEST":
-        // ホストが参加リクエストを受信した場合の処理
-        if (this.room && this.room.hostId === this.localPlayerId && this.room.code === payload.code) {
+      case "JOIN_REQUEST": {
+        // ホストがゲストからの参加リクエストを受信した場合の処理
+        const reqCode = payload.code || msg.roomCode;
+        if (this.room && this.room.hostId === this.localPlayerId && this.room.code === reqCode) {
           if (this.room.status !== "waiting") {
             this._send("JOIN_REJECTED", {
+              code: reqCode,
               targetId: payload.player.id,
               reason: "すでに試合が開始されているため途中参加できません。"
             });
@@ -2017,6 +2072,7 @@ const OnlineEngine = {
           }
           if (this.room.players.length >= this.room.settings.maxPlayers) {
             this._send("JOIN_REJECTED", {
+              code: reqCode,
               targetId: payload.player.id,
               reason: "ルームが満員です。"
             });
@@ -2025,17 +2081,21 @@ const OnlineEngine = {
           if (!this.room.players.some(p => p.id === payload.player.id)) {
             this.room.players.push(payload.player);
             UIManager.showToast(`🎉 ${payload.player.name} がルームに参加しました！`, "success");
-            this.syncRoomState("PLAYER_JOINED");
-            UIManager.render();
           }
+          // 参加承認として最新のルーム状態をブロードキャスト同期
+          this.syncRoomState("PLAYER_JOINED");
+          UIManager.render();
         }
         break;
+      }
 
       case "JOIN_REJECTED":
-        if (payload.targetId === this.localPlayerId) {
-          UIManager.showModal("参加エラー", payload.reason || "ルームに参加できませんでした。");
+      case "ROOM_NOT_FOUND":
+        if (!payload.targetId || payload.targetId === this.localPlayerId) {
+          this._clearJoinTimeout();
           this.room = null;
-          UIManager.navigate("title");
+          UIManager.showModal("参加エラー", payload.reason || "指定されたルーム番号が見つかりませんでした。");
+          UIManager.navigate("joinRoom");
         }
         break;
 
@@ -2081,13 +2141,32 @@ const OnlineEngine = {
       case "RECONNECT":
         if (this.room && payload.playerId && payload.playerId !== this.localPlayerId) {
           this.handleReconnect(payload.playerId);
+          // ホストなら最新状態を即座に再送して復帰させる
+          if (this.room.hostId === this.localPlayerId) {
+            this.syncRoomState("SYNC_ON_RECONNECT");
+          }
         }
         break;
 
       case "ROOM_SYNC":
       case "ROOM_SYNC_FORCE": {
         const incomingRoom = payload.room || payload;
-        if (!incomingRoom || !this.room || this.room.code !== incomingRoom.code) return;
+        if (!incomingRoom || !incomingRoom.code) return;
+
+        // ゲストが参加承認待ちだった場合、ここで正式にルーム入室確定
+        const isJoiningThisRoom = this.pendingJoinCode === incomingRoom.code &&
+          incomingRoom.players && incomingRoom.players.some(p => p.id === this.localPlayerId);
+
+        if (!this.room && !isJoiningThisRoom) return;
+        if (this.room && this.room.code !== incomingRoom.code) return;
+
+        if (isJoiningThisRoom) {
+          this._clearJoinTimeout();
+          this.room = incomingRoom;
+          UIManager.showToast(`✅ ルーム（${incomingRoom.code}）に参加しました！`, "success");
+          UIManager.navigate("lobby");
+          return;
+        }
 
         const prevStatus = this.room.status;
         const prevRaceIdx = this.room.currentRaceIndex;
@@ -2154,6 +2233,7 @@ const OnlineEngine = {
    */
   createRoom(playerProfile, settings) {
     this.clearAllTimers();
+    this._clearJoinTimeout();
     this.localPlayerId = "player_" + Date.now() + "_" + Math.floor(Math.random() * 1000);
     const code = this.generateRoomCode();
 
@@ -2193,7 +2273,12 @@ const OnlineEngine = {
       return false;
     }
 
+    this.clearAllTimers();
+    this._clearJoinTimeout();
+    this.room = null;
+    this.pendingJoinCode = code;
     this.localPlayerId = "player_" + Date.now() + "_" + Math.floor(Math.random() * 1000);
+
     const newPlayer = {
       id: this.localPlayerId,
       name: playerProfile.name,
@@ -2205,18 +2290,22 @@ const OnlineEngine = {
       history: []
     };
 
-    // WebSocket経由でルームへ参加リクエスト送信（初期待機状態を作成）
-    this.room = {
-      code,
-      hostId: "remote_host",
-      status: "waiting",
-      settings: Storage.loadRoomSettings(),
-      players: [newPlayer],
-      currentRaceIndex: 0,
-      races: [],
-      isRemoteSearch: true
-    };
+    // WebSocket経由でルームへ参加リクエスト送信（ホストからROOM_SYNCが返ってくるのを待つ）
     this._send("JOIN_REQUEST", { code, player: newPlayer });
+    UIManager.render();
+
+    // 一定時間内にルームが見つからない・応答がない場合はエラー表示してリセット
+    this.joinTimeoutTimer = setTimeout(() => {
+      if (this.pendingJoinCode === code && !this.room) {
+        this._clearJoinTimeout();
+        UIManager.render();
+        UIManager.showModal(
+          "接続・参加タイムアウト",
+          `ルーム番号「${code}」が見つからないか、サーバーがスリープから起動中です。\n数秒待ってからもう一度「参加する」を押してください。`
+        );
+      }
+    }, Config.network.JOIN_TIMEOUT_MS);
+
     return true;
   },
 
@@ -3229,9 +3318,111 @@ const UIManager = {
         <div class="flex items-center gap-3">
           <div class="bg-white/20 backdrop-blur-sm p-2 rounded-2xl text-2xl">🏇</div>
           <div>
-            <div class="flex items-center gap-2">
+            <div class="flex flex-wrap items-center gap-2">
               <h1 class="text-lg sm:text-2xl font-black tracking-wide">${Config.text.GAME_TITLE}</h1>
               ${room ? `<span class="bg-yellow-400 text-slate-900 text-xs font-black px-2.5 py-0.5 rounded-full">ROOM: ${room.code}</span>` : ""}
+              <span id="wsStatusBadge"></span>
+            </div>
+            ${subtitle ? `<p class="text-xs sm:text-sm text-blue-100 font-bold">${subtitle}</p>` : ""}
+          </div>
+        </div>
+
+        <div class="flex items-center gap-2 sm:gap-3">
+          ${me && room.status === "playing" && showDisconnectTest ? `
+            <button onclick="UIManager.toggleSimulatedDisconnect()"
+                    class="btn-pop px-3 py-1.5 rounded-xl text-xs font-bold shadow border border-white/40 ${me.isConnected ? 'bg-white/20 text-white' : 'bg-red-500 text-white'}">
+              ${me.isConnected ? "📡 切断テスト" : "🔄 再接続する"}
+            </button>
+          ` : ""}
+
+          <div class="flex items-center gap-2 bg-white/15 px-3 py-1.5 rounded-2xl">
+            ${AvatarEngine.renderAvatarHtml(this.playerProfile.avatarId, 34, me?.isDisqualified)}
+            <div class="text-left leading-tight">
+              <div class="text-xs font-extrabold">${this._escapeHtml(this.playerProfile.name)}</div>
+              ${me ? `<div class="text-[11px] font-black text-yellow-300">${me.points.toLocaleString()} pt</div>` : ""}
+            </div>
+          </div>
+        </div>
+      </header>
+    `;
+  },
+
+  toggleSimulatedDisconnect() {
+    const me = OnlineEngine.room?.players.find(p => p.id === OnlineEngine.localPlayerId);
+    if (!me) return;
+    if (me.isConnected) {
+      OnlineEngine.handleDisconnect(me.id);
+    } else {
+      OnlineEngine.handleReconnect(me.id);
+    }
+  },
+
+  /* --------------------------------------------------------------------------
+   * メイン描画ルーター（各画面の描画関数を独立して呼び出す）
+   * -------------------------------------------------------------------------- */
+  render() {
+    const app = document.getElementById("app");
+    if (!app) return;
+
+    switch (this.currentScreen) {
+      case "title":
+        app.innerHTML = this.renderTitleScreen();
+        break;
+      case "avatar":
+        app.innerHTML = this.renderAvatarScreen();
+        break;
+      case "createRoom":
+        app.innerHTML = this.renderCreateRoomScreen();
+        break;
+      case "joinRoom":
+        app.innerHTML = this.renderJoinRoomScreen();
+        break;
+      case "lobby":
+        app.innerHTML = this.renderLobbyScreen();
+        break;
+      case "roomSettings":
+        app.innerHTML = this.renderRoomSettingsScreen();
+        break;
+      case "prediction":
+        app.innerHTML = this.renderPredictionScreen();
+        break;
+      case "race":
+        app.innerHTML = this.renderRaceScreen();
+        this._mountRaceCanvas();
+        break;
+      case "raceResult":
+        app.innerHTML = this.renderResultScreen();
+        break;
+      case "midRanking":
+        app.innerHTML = this.renderMidRankingScreen();
+        break;
+      case "finalResult":
+        app.innerHTML = this.renderFinalRankingScreen();
+        break;
+      default:
+        app.innerHTML = this.renderTitleScreen();
+    }
+    OnlineEngine._updateConnectionBadge();
+  },
+
+  /**
+   * 共通ヘッダー生成（明るい青を基調としたデザイン・仕様17）
+   */
+  _renderHeader(subtitle = "", showDisconnectTest = false) {
+    const t = Config.ui.THEME;
+    const room = OnlineEngine.room;
+    const me = room ? room.players.find(p => p.id === OnlineEngine.localPlayerId) : null;
+
+    return `
+      <header class="w-full rounded-3xl px-4 sm:px-6 py-3 sm:py-4 mb-4 shadow-md flex flex-wrap items-center justify-between gap-3 text-white"
+              style="background: linear-gradient(135deg, ${t.primary}, #1E88E5);">
+        <div class="flex items-center gap-3">
+          <div class="bg-white/20 backdrop-blur-sm p-2 rounded-2xl text-2xl">🏇</div>
+          <div>
+            <div class="flex flex-wrap items-center gap-2">
+              <h1 class="text-lg sm:text-2xl font-black tracking-wide">${Config.text.GAME_TITLE}</h1>
+              ${room ? `<span class="bg-yellow-400 text-slate-900 text-xs font-black px-2.5 py-0.5 rounded-full">ROOM: ${room.code}</span>` : ""}
+              <span id="wsStatusBadge"></span>
             </div>
             ${subtitle ? `<p class="text-xs sm:text-sm text-blue-100 font-bold">${subtitle}</p>` : ""}
           </div>
@@ -3273,75 +3464,64 @@ const UIManager = {
   renderTitleScreen() {
     const t = Config.ui.THEME;
     return `
-      <div class="flex-grow flex flex-col items-center justify-center py-4 px-2 animate-slide-up">
-        <div class="w-full max-w-2xl rounded-3xl p-6 sm:p-10 shadow-xl text-center border-4 relative overflow-hidden"
+      ${this._renderHeader(Config.text.GAME_SUBTITLE)}
+      <div class="flex-grow flex items-center justify-center p-2 animate-slide-up">
+        <div class="w-full max-w-2xl rounded-3xl p-6 sm:p-10 shadow-xl text-center border-4"
              style="background-color: ${t.card}; border-color: ${t.secondary};">
-          
-          <!-- 上部装飾バッジ -->
-          <div class="inline-flex items-center gap-2 px-4 py-1.5 rounded-full text-xs sm:text-sm font-black mb-4 shadow-sm"
-               style="background-color: ${t.background}; color: ${t.primary};">
-            <span>🏆 全5レース制</span>
-            <span>・</span>
-            <span>8〜12人対戦</span>
-            <span>・</span>
-            <span>登録馬30頭</span>
+          <div class="inline-block px-4 py-1.5 rounded-full text-xs font-black mb-3 text-white shadow-sm"
+               style="background-color: ${t.primary};">
+            全5レース制 オンライン競馬予想バトル
           </div>
+          <h2 class="text-3xl sm:text-5xl font-black mb-3 tracking-tight" style="color: ${t.primary};">
+            ${Config.text.GAME_TITLE}
+          </h2>
+          <p class="text-xs sm:text-sm font-bold mb-6" style="color: ${t.subText};">
+            ${Config.text.GAME_SUBTITLE}
+          </p>
 
-          <!-- メインタイトル -->
-          <div class="my-2">
-            <div class="text-5xl sm:text-6xl mb-2">🏇💨</div>
-            <h1 class="text-4xl sm:text-6xl font-black tracking-tight mb-3" style="color: ${t.primary};">
-              ${Config.text.GAME_TITLE}
-            </h1>
-            <p class="text-sm sm:text-base font-bold mb-6" style="color: ${t.subText};">
-              ${Config.text.GAME_SUBTITLE}
-            </p>
-          </div>
-
-          <!-- 現在のプレイヤープロフィール＆アバター変更カード -->
-          <div class="rounded-2xl p-4 mb-6 flex flex-col sm:flex-row items-center justify-between gap-4 border-2"
+          <!-- プレイヤープロフィール設定エリア -->
+          <div class="max-w-md mx-auto p-4 sm:p-5 rounded-2xl mb-6 border-2 flex flex-col sm:flex-row items-center gap-4"
                style="background-color: ${t.background}; border-color: ${t.secondary};">
-            <div class="flex items-center gap-3 w-full sm:w-auto">
-              ${AvatarEngine.renderAvatarHtml(this.playerProfile.avatarId, 56)}
-              <div class="text-left flex-grow">
-                <label class="block text-xs font-bold mb-1" style="color: ${t.subText};">プレイヤー名（1〜12文字）</label>
-                <input type="text"
-                       maxlength="12"
-                       value="${this._escapeHtml(this.playerProfile.name)}"
-                       onchange="UIManager.updatePlayerName(this.value)"
-                       class="w-full sm:w-48 px-3 py-1.5 rounded-xl font-extrabold text-sm border-2 focus:outline-none"
-                       style="border-color: ${t.primary}; color: ${t.text};" />
-              </div>
+            <div class="relative cursor-pointer group" onclick="UIManager.openAvatarSelector()">
+              ${AvatarEngine.renderAvatarHtml(this.playerProfile.avatarId, 72)}
+              <span class="absolute -bottom-1 -right-1 bg-yellow-400 text-slate-900 text-[10px] font-black px-2 py-0.5 rounded-full shadow border border-white">
+                変更
+              </span>
             </div>
-            <button onclick="UIManager.openAvatarSelector()"
-                    class="btn-pop w-full sm:w-auto px-4 py-2.5 rounded-xl font-extrabold text-sm shadow flex items-center justify-center gap-1.5"
-                    style="background-color: ${t.accent}; color: ${t.text};">
-              <span>🎨</span>
-              <span>アバター変更 (全40種)</span>
-            </button>
+            <div class="flex-grow w-full text-left">
+              <label class="block text-xs font-black mb-1" style="color: ${t.subText};">プレイヤー名（12文字以内）</label>
+              <input type="text"
+                     maxlength="12"
+                     value="${this._escapeHtml(this.playerProfile.name)}"
+                     oninput="UIManager.updatePlayerName(this.value)"
+                     class="w-full px-3.5 py-2 rounded-xl font-black text-base border-2 bg-white focus:outline-none"
+                     style="border-color: ${t.primary};" />
+              <button onclick="UIManager.openAvatarSelector()"
+                      class="mt-2 text-xs font-extrabold underline"
+                      style="color: ${t.primary};">
+                🎨 アバターを選択する（全40種類）
+              </button>
+            </div>
           </div>
 
           <!-- メインアクションボタン -->
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-6">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 max-w-lg mx-auto mb-6">
             <button onclick="UIManager.navigate('createRoom')"
                     class="btn-pop py-4 px-6 rounded-2xl font-black text-lg text-white shadow-lg flex flex-col items-center justify-center gap-1"
                     style="background: linear-gradient(135deg, ${t.primary}, #1E88E5);">
-              <span class="text-2xl">🏟️</span>
-              <span>ルームを作成する</span>
-              <span class="text-xs font-bold text-blue-100">1人＋CPU7人〜即プレイ可能</span>
+              <span>🏟️ ルームを作成する</span>
+              <span class="text-[11px] font-bold text-blue-100">ホストとして部屋を作る（1人＋CPU対戦も可）</span>
             </button>
 
             <button onclick="UIManager.navigate('joinRoom')"
-                    class="btn-pop py-4 px-6 rounded-2xl font-black text-lg shadow-lg flex flex-col items-center justify-center gap-1 border-2"
-                    style="background-color: ${t.card}; border-color: ${t.primary}; color: ${t.primary};">
-              <span class="text-2xl">🔑</span>
-              <span>ルームに参加する</span>
-              <span class="text-xs font-bold" style="color: ${t.subText};">6桁のルーム番号を入力</span>
+                    class="btn-pop py-4 px-6 rounded-2xl font-black text-lg text-white shadow-lg flex flex-col items-center justify-center gap-1"
+                    style="background: linear-gradient(135deg, ${t.success}, #2E7D32);">
+              <span>🔑 ルームに参加する</span>
+              <span class="text-[11px] font-bold text-emerald-100">6桁のルーム番号を入力して参加</span>
             </button>
           </div>
 
-          <!-- 注意書き（仕様1-2） -->
-          <p class="text-xs font-bold" style="color: ${t.subText};">
+          <p class="text-[11px] font-bold" style="color: ${t.subText};">
             ${Config.text.DISCLAIMER_POINTS}
           </p>
         </div>
@@ -3633,6 +3813,8 @@ const UIManager = {
    * -------------------------------------------------------------------------- */
   renderJoinRoomScreen() {
     const t = Config.ui.THEME;
+    const isSearching = Boolean(OnlineEngine.pendingJoinCode);
+
     return `
       ${this._renderHeader("ルームに参加する")}
       <div class="flex-grow flex items-center justify-center p-2 animate-slide-up">
@@ -3648,20 +3830,28 @@ const UIManager = {
                  inputmode="numeric"
                  maxlength="6"
                  placeholder="例: 123456"
+                 ${isSearching ? "disabled" : ""}
                  value="${this.joinCodeInput}"
                  oninput="UIManager.joinCodeInput = this.value.replace(/[^0-9]/g, '')"
-                 class="w-full text-center text-3xl tracking-[0.4em] font-black py-4 rounded-2xl border-4 mb-6 focus:outline-none"
+                 class="w-full text-center text-3xl tracking-[0.4em] font-black py-4 rounded-2xl border-4 mb-6 focus:outline-none disabled:opacity-60"
                  style="border-color: ${t.primary}; background-color: ${t.background};" />
 
+          ${isSearching ? `
+            <div class="mb-5 p-3 rounded-2xl bg-blue-50 text-blue-700 font-black text-sm animate-pulse">
+              🔄 ルーム「${OnlineEngine.pendingJoinCode}」へ接続・照会中...
+            </div>
+          ` : ""}
+
           <div class="flex gap-3">
-            <button onclick="UIManager.navigate('title')"
+            <button onclick="UIManager.cancelJoinAndGoTitle()"
                     class="btn-pop flex-1 py-3.5 rounded-2xl font-extrabold text-sm bg-slate-200 text-slate-700">
               戻る
             </button>
-            <button onclick="UIManager.submitJoinRoom()"
-                    class="btn-pop flex-1 py-3.5 rounded-2xl font-black text-base text-white shadow-lg"
+            <button ${isSearching ? "disabled" : ""}
+                    onclick="UIManager.submitJoinRoom()"
+                    class="btn-pop flex-1 py-3.5 rounded-2xl font-black text-base text-white shadow-lg disabled:opacity-50"
                     style="background-color: ${t.primary};">
-              参加する
+              ${isSearching ? "接続中..." : "参加する"}
             </button>
           </div>
         </div>
@@ -3669,10 +3859,13 @@ const UIManager = {
     `;
   },
 
+  cancelJoinAndGoTitle() {
+    OnlineEngine._clearJoinTimeout();
+    this.navigate("title");
+  },
+
   submitJoinRoom() {
-    if (OnlineEngine.joinRoom(this.joinCodeInput, this.playerProfile)) {
-      this.navigate("lobby");
-    }
+    OnlineEngine.joinRoom(this.joinCodeInput, this.playerProfile);
   },
 
   /* --------------------------------------------------------------------------
