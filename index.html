@@ -3200,6 +3200,20 @@ const UIManager = {
     // 最終オッズ確定（仕様7-4）
     race.finalOdds = EconomyCore.calculateOdds(race.horses, race.predictions, room.settings.dummyVotesPerHorse);
 
+    OnlineEngine.syncRoomState("RACE_STARTED");
+    this.navigate("race");
+  },
+
+  /**
+   * レース決着後：各プレイヤーのポイント計算と履歴を反映
+   */
+  _applyRacePointsAndHistory() {
+    const room = OnlineEngine.room;
+    if (!room) return;
+    const race = room.races[room.currentRaceIndex];
+    if (!race || race.pointsApplied) return;
+    race.pointsApplied = true;
+
     // 各プレイヤーのポイント計算（仕様7-5）
     room.players.forEach(player => {
       if (player.isDisqualified) return;
@@ -3228,14 +3242,16 @@ const UIManager = {
       });
     });
 
-    OnlineEngine.syncRoomState("RACE_STARTED");
-    this.navigate("race");
+    if (room.hostId === OnlineEngine.localPlayerId) {
+      OnlineEngine.syncRoomState("RACE_POINTS_APPLIED");
+    }
   },
 
   /**
    * レース終了後：1着→2着→3着→4着の順次発表開始（仕様6-4）
    */
   startRaceResultPresentation() {
+    this._applyRacePointsAndHistory();
     this.podiumRevealStep = 1;
     this.navigate("raceResult");
 
